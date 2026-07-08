@@ -106,7 +106,8 @@ def _process_registrations(connection) -> None:
                 )
             else:
                 connection.execute(
-                    "INSERT INTO users(tele_chat_id, keywords) VALUES(?, ?) "
+                    "INSERT INTO users(tele_chat_id, keywords, joined_at_job_id) "
+                    "VALUES(?, ?, (SELECT COALESCE(MAX(id), 0) FROM jobs)) "
                     "ON CONFLICT(tele_chat_id) DO UPDATE SET keywords = excluded.keywords",
                     (chat_id, cleaned),
                 )
@@ -139,7 +140,7 @@ def run():
 
     
     users = connection.execute(
-        "SELECT id, tele_chat_id, keywords FROM users"
+        "SELECT id, tele_chat_id, keywords, joined_at_job_id FROM users"
     ).fetchall()
 
     for user in users:
@@ -153,9 +154,10 @@ def run():
                 SELECT id, source, external_id, title, company, description, url
                 FROM jobs
                 WHERE status = 'new'
+                  AND id > ?
                   AND id NOT IN (SELECT job_id FROM notifications WHERE user_id = ?)
                 """,
-                (user["id"],),
+                (user["joined_at_job_id"], user["id"]),
             ).fetchall()
 
             matched = []

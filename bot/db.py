@@ -48,10 +48,17 @@ def init_db() -> None:
         CREATE TABLE IF NOT EXISTS users(
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             tele_chat_id TEXT NOT NULL UNIQUE,
-            keywords TEXT NOT NULL
+            keywords TEXT NOT NULL,
+            joined_at_job_id INTEGER NOT NULL DEFAULT 0
         )
         """
     )
+
+    user_cols = [r["name"] for r in conn.execute("PRAGMA table_info(users)")]
+    if "joined_at_job_id" not in user_cols:
+        conn.execute(
+            "ALTER TABLE users ADD COLUMN joined_at_job_id INTEGER NOT NULL DEFAULT 0"
+        )
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS notifications (
