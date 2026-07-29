@@ -55,7 +55,9 @@ class GreenhouseSource(Source):
 
         (Greenhouse has no employment-type field, so we filter on the text.)
         """
-        resp = requests.get(API_URL.format(board=board), timeout=10)
+        # 30s (not 10s): Greenhouse can be slow to first byte from some hosts,
+        # and per-board isolation means a timeout here silently drops the board.
+        resp = requests.get(API_URL.format(board=board), timeout=30)
         resp.raise_for_status()
         raw_jobs = resp.json().get("jobs", [])   # .get(..., []) -> safe if key missing
         jobs = [self._to_job(board, raw) for raw in raw_jobs]
