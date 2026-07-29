@@ -13,14 +13,26 @@ load_dotenv()
 
 def _list(name: str) -> list[str]:
     raw = os.getenv(name, "")
-   
+
     companies_pre_stripped = raw.split(",")
     companies = []
     for s in companies_pre_stripped:
         s = s.strip()
         if s != "":
             companies.append(s)
-    return companies  
+    return companies
+
+
+def _bool(name: str, default: bool = False) -> bool:
+    """Parse a boolean env var from common true-ish spellings (1/true/yes/on).
+
+    Anything else -- including unset -- is False (via `default`), so a source
+    stays OFF unless explicitly switched on.
+    """
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
@@ -30,3 +42,14 @@ LEVER_COMPANIES = _list("LEVER_COMPANIES")
 ASHBY_BOARDS = _list("ASHBY_BOARDS")
 KEYWORDS = [k.lower() for k in _list("KEYWORDS")]
 DB_PATH = os.getenv("DB_PATH", "jobs.db")
+
+# Careers@Gov (Singapore public-service internships). OFF by default: the source
+# must be audited (verify_careersgov.py) and seeded before it is enabled, or the
+# first pipeline run would blast the entire open backlog to every subscriber.
+CAREERSGOV_ENABLED = _bool("CAREERSGOV_ENABLED", False)
+CAREERSGOV_DATA_URL = os.getenv(
+    "CAREERSGOV_DATA_URL",
+    "https://raw.githubusercontent.com/"
+    "opengovsg/careersgovsg-jobs-data/"
+    "main/data/job-listings.json",
+)

@@ -4,7 +4,14 @@ from bot.db import init_db, get_connection, get_meta, set_meta
 from bot.sources.greenhouse import GreenhouseSource
 from bot.sources.lever import LeverSource
 from bot.sources.ashby import AshbySource
-from bot.config import GREENHOUSE_BOARDS, LEVER_COMPANIES, ASHBY_BOARDS
+from bot.sources.careersgov import CareersGovSource
+from bot.config import (
+    GREENHOUSE_BOARDS,
+    LEVER_COMPANIES,
+    ASHBY_BOARDS,
+    CAREERSGOV_ENABLED,
+    CAREERSGOV_DATA_URL,
+)
 from bot.scoring import matches
 from bot.sources.base import Job
 from bot.telegram import send_message, get_updates
@@ -20,18 +27,37 @@ RATE_LIMIT = 5            # max /keyword messages accepted per chat, per window
 RATE_WINDOW = 60          # rate-limit window length, in seconds
 
 
+def _location_allowed(job: Job) -> bool:
+    """Source-aware location gate.
+
+    Greenhouse / Lever / Ashby are worldwide ATS boards, so we keep only roles
+    whose location contains LOCATION_KEYWORD ("singapore"). Careers@Gov is a
+    Singapore-native source whose records often have an empty location, so the
+    filter is bypassed for it -- but ONLY for it, never globally.
+    """
+    if job.source == "careersgov":
+        return True
+    return LOCATION_KEYWORD in job.location.lower()
+
+
 def _fetch_all() -> list[Job]:
-    """Fetch + normalize jobs from every configured source (Greenhouse, Lever, Ashby)."""
+    """Fetch + normalize jobs from every configured source.
+
+    Greenhouse / Lever / Ashby are always on; Careers@Gov is appended only when
+    CAREERSGOV_ENABLED is true (audit + seed before enabling -- see README)."""
     sources = [
         GreenhouseSource(GREENHOUSE_BOARDS),
         LeverSource(LEVER_COMPANIES),
         AshbySource(ASHBY_BOARDS),
     ]
+    if CAREERSGOV_ENABLED:
+        sources.append(CareersGovSource(CAREERSGOV_DATA_URL))
+
     jobs: list[Job] = []
     for src in sources:
         jobs.extend(src.fetch())
-    # global location filter: keep only roles whose location matches LOCATION_KEYWORD
-    return [j for j in jobs if LOCATION_KEYWORD in j.location.lower()]
+    # source-aware location filter (SG-only for worldwide boards, bypass for Careers@Gov)
+    return [j for j in jobs if _location_allowed(j)]
 
 
 HELP_TEXT = (

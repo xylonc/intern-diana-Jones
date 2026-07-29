@@ -1,5 +1,9 @@
 .env
+# SQLite database, and ANY dump/backup of it — may contain subscriber chat_ids.
+# The broad *.db rule misses names like jobs.db.seeded-backup, so match those too.
 *.db
+jobs.db*
+*-backup*
 *.log
 __pycache__/
 .venv/

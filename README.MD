@@ -8,6 +8,10 @@ It polls Greenhouse, Lever, and Ashby job boards on a schedule, normalizes every
 posting into a common shape, keeps only Singapore intern/short-term roles, and
 notifies each user about new roles matching the keywords they registered.
 
+An optional fourth source, **Careers@Gov**, adds Singapore public-service
+internships. It is off by default and must be audited and seeded before it is
+switched on — see [Careers@Gov](#careersgov-singapore-public-service) below.
+
 ---
 
 ## How it works
@@ -91,6 +95,66 @@ location filter will surface a SG role automatically the moment one is posted.
 
 After adding boards, **re-run `python main.py seed`** before the next pipeline
 pass, or the new boards' existing backlog will be alerted to every subscriber.
+
+
+## Careers@Gov (Singapore public-service)
+
+Careers@Gov is an **optional, off-by-default** source for Singapore
+public-service internships (GovTech, ministries, statutory boards, etc.). It
+behaves differently from the ATS boards above in a few deliberate ways:
+
+- **Singapore-native — the location filter is intentionally bypassed.** Unlike
+  Greenhouse / Lever / Ashby (worldwide boards that still require `"singapore"`
+  in the location), every Careers@Gov role is a Singapore role, and many records
+  ship an *empty* `location`. Applying the SG filter would silently drop most of
+  them, so the pipeline skips the location check for `source == "careersgov"`
+  only. The filter stays fully in force for the other three sources.
+- **Only internship-like records are kept.** The public service posts a large
+  volume of contract / temporary / fixed-term roles; those are **not** treated
+  as internships here. A record is retained only when Careers@Gov's own
+  internship employment code (`0005`) is set, its employment type normalises to
+  intern/internship, or its *title* contains the whole word "intern"/
+  "internship". The description is intentionally **not** scanned — a lecturer or
+  manager role can mention supervising interns without being one.
+- **Job links are reconstructed per underlying platform.** Each record names the
+  ATS the agency actually posted on (`hrp`, `greenhouse`, `workable`, …); the
+  bot rebuilds the canonical application URL from the record's identifiers
+  (`jobs.careers.gov.sg/...` or `apply.workable.com/j/...`). A record whose link
+  can't be built is dropped, because an alert with no application link is
+  useless. (This "workable" handling is unrelated to the future Workday source —
+  Workable and Workday are different systems.)
+- **The data refreshes periodically, not in real time.** The source is a
+  published JSON snapshot maintained by OpenGovSG, so new roles appear on that
+  file's refresh cadence rather than the instant an agency posts them.
+
+### Enabling Careers@Gov (audit + seed first)
+
+Enabling without seeding would blast **every currently-open** government
+internship to every subscriber on the first run. Follow this order:
+
+1. Deploy the code with the source still off:
+   ```ini
+   CAREERSGOV_ENABLED=false
+   ```
+2. Audit the live dataset (read-only — never writes the DB or sends messages):
+   ```bash
+   python verify_careersgov.py
+   ```
+3. Review the internship count, platform/agency breakdown, and sample links.
+4. Turn the source on:
+   ```ini
+   CAREERSGOV_ENABLED=true
+   ```
+5. **Seed the current backlog before the first normal run**, so existing open
+   roles are recorded as already-seen rather than alerted:
+   ```bash
+   python main.py seed
+   ```
+6. Start / restart the scheduled pipeline as usual.
+
+> ⚠️ Do **not** run `python main.py` (a normal pipeline pass) after enabling the
+> source but before seeding — that is exactly the flood scenario the seed step
+> prevents.
 
 
 ## Database
@@ -251,7 +315,10 @@ bot/
     greenhouse.py
     lever.py
     ashby.py
+    careersgov.py      # Careers@Gov snapshot (optional; SG public-service interns)
 main.py                # entry points: run pipeline / register / seed
+verify_boards.py       # audit candidate Greenhouse/Lever/Ashby slugs (read-only)
+verify_careersgov.py   # audit the Careers@Gov dataset (read-only)
 requirements.txt
 .env.example
 ```
@@ -260,6 +327,19 @@ requirements.txt
 
 ## Roadmap / non-goals
 
+- **Planned — Workday source.** A future phase will add Workday coverage for the
+  big Singapore fintech/banking employers that this bot currently can't read. It
+  is intentionally **not** built yet, and is a separate effort from the
+  Careers@Gov "workable" links above (Workable ≠ Workday). The plan:
+  - one reusable `WorkdaySource` (not one class per company);
+  - a config file listing selected company tenants/sites;
+  - targeted at Singapore fintech and banking employers;
+  - title-based internship detection, because Workday often labels internships
+    as "Full time";
+  - source-specific Singapore location normalisation;
+  - failure isolation per Workday tenant, like the existing per-board isolation.
+
+  No speculative Workday code, config, or dependencies are added in this phase.
 - **Non-goal:** AI/LLM scoring lives in a *separate* downstream agent that reads
   this bot's SQLite `jobs` table — it is deliberately not embedded here. This bot
   stays keyword-only and deterministic.
