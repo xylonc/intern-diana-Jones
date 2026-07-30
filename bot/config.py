@@ -23,6 +23,14 @@ def _list(name: str) -> list[str]:
     return companies
 
 
+def _int(name: str, default: int) -> int:
+    """Parse an int env var, falling back to `default` if unset or malformed."""
+    try:
+        return int(os.getenv(name, "").strip())
+    except ValueError:
+        return default
+
+
 def _bool(name: str, default: bool = False) -> bool:
     """Parse a boolean env var from common true-ish spellings (1/true/yes/on).
 
@@ -42,6 +50,13 @@ LEVER_COMPANIES = _list("LEVER_COMPANIES")
 ASHBY_BOARDS = _list("ASHBY_BOARDS")
 KEYWORDS = [k.lower() for k in _list("KEYWORDS")]
 DB_PATH = os.getenv("DB_PATH", "jobs.db")
+
+# Health check. STALE_HOURS: how long without a completed run before the daily
+# report flags it (should comfortably exceed the pipeline's cron interval).
+HEALTH_STALE_HOURS = _int("HEALTH_STALE_HOURS", 3)
+HEALTH_RETENTION_DAYS = _int("HEALTH_RETENTION_DAYS", 30)
+# Timestamps are stored UTC; shift them for display so the report reads in local time.
+HEALTH_TZ_OFFSET_HOURS = _int("HEALTH_TZ_OFFSET_HOURS", 8)
 
 # Careers@Gov (Singapore public-service internships). OFF by default: the source
 # must be audited (verify_careersgov.py) and seeded before it is enabled, or the

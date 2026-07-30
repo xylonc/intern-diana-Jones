@@ -19,11 +19,13 @@ class LeverSource(Source):
 
     def fetch(self) -> list[Job]:
         jobs: list[Job] = []
+        self.errors = []
         for company in self.companies:
             try:
                 jobs.extend(self._fetch_company(company))
             except Exception as e:
                 # one dead/invalid token must not crash the whole run
+                self.errors.append(f"lever/{company}: {type(e).__name__}")
                 print(f"[lever] failed to fetch {company!r}: {type(e).__name__}: {e}")
         return jobs
 

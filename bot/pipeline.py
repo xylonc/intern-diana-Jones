@@ -1,4 +1,6 @@
+import json
 import time
+from dataclasses import dataclass, field
 
 from bot.db import init_db, get_connection, get_meta, set_meta
 from bot.sources.greenhouse import GreenhouseSource
@@ -40,7 +42,20 @@ def _location_allowed(job: Job) -> bool:
     return LOCATION_KEYWORD in job.location.lower()
 
 
-def _fetch_all() -> list[Job]:
+@dataclass
+class FetchResult:
+    """A fetch pass plus the counts the health check reports on.
+
+    `fetched` is everything the sources returned; `jobs` is what survived the
+    location gate. The gap between them is the filter working, not a fault.
+    """
+    jobs: list[Job] = field(default_factory=list)
+    fetched: int = 0
+    per_source: dict[str, dict[str, int]] = field(default_factory=dict)
+    errors: list[str] = field(default_factory=list)
+
+
+def _fetch_all() -> FetchResult:
     """Fetch + normalize jobs from every configured source.
 
     Greenhouse / Lever / Ashby are always on; Careers@Gov is appended only when
@@ -53,11 +68,23 @@ def _fetch_all() -> list[Job]:
     if CAREERSGOV_ENABLED:
         sources.append(CareersGovSource(CAREERSGOV_DATA_URL))
 
-    jobs: list[Job] = []
+    result = FetchResult()
     for src in sources:
-        jobs.extend(src.fetch())
-    # source-aware location filter (SG-only for worldwide boards, bypass for Careers@Gov)
-    return [j for j in jobs if _location_allowed(j)]
+        fetched = src.fetch()
+        result.errors.extend(getattr(src, "errors", []))
+        result.fetched += len(fetched)
+        # source-aware location filter (SG-only for worldwide boards, bypass for Careers@Gov)
+        kept = [j for j in fetched if _location_allowed(j)]
+        result.jobs.extend(kept)
+        # Both numbers, because kept alone can't diagnose a source: the worldwide
+        # boards legitimately keep 0 most passes, so only the fetched count
+        # distinguishes "nothing in Singapore today" from "the board is dead".
+        result.per_source[_source_name(src)] = {"fetched": len(fetched), "kept": len(kept)}
+    return result
+
+
+def _source_name(src) -> str:
+    return type(src).__name__.replace("Source", "").lower()
 
 
 HELP_TEXT = (
@@ -155,16 +182,28 @@ def register():
 def run():
     init_db()
     connection = get_connection()
-    jobs = _fetch_all()
-    for j in jobs:
+
+    # Committed up front, on its own: if this run dies, finished_at stays NULL,
+    # which is how the health check tells "crashed mid-run" from "never ran".
+    # Leaving it uncommitted wouldn't work -- the per-user rollback below would
+    # wipe it when an unrelated user fails.
+    run_id = connection.execute("INSERT INTO runs DEFAULT VALUES").lastrowid
+    connection.commit()
+
+    fetch = _fetch_all()
+    changes_before = connection.total_changes
+    for j in fetch.jobs:
         connection.execute(
             "INSERT OR IGNORE INTO jobs(source, external_id, title, company, description, url, location) "
             "VALUES(?, ?, ?, ?, ?, ?, ?)",
             (j.source, j.external_id, j.title, j.company, j.description, j.url, j.location),
         )
     connection.commit()
+    # Rows IGNOREd as duplicates don't count as changes, so the delta is exactly
+    # the number of genuinely new postings.
+    inserted = connection.total_changes - changes_before
+    notified = 0
 
-    
     users = connection.execute(
         "SELECT id, tele_chat_id, keywords, joined_at_job_id FROM users"
     ).fetchall()
@@ -228,6 +267,7 @@ def run():
                         (user["id"], job_id),
                     )
                 connection.commit()
+                notified += len(chunk)   # counted after the commit, so it reflects durable sends
         except Exception as e:
             # roll back any half-built transaction so the next user starts clean;
             # the unsent jobs stay out of `notifications`, so they retry next run.
@@ -235,6 +275,23 @@ def run():
             print(f"[notify] user {user['id']} failed: {type(e).__name__}: {e}")
             continue
 
+    # Deliberately not in a finally: if we never reach here, finished_at should
+    # stay NULL. That's the crash signal, not a bug to paper over.
+    connection.execute(
+        "UPDATE runs SET finished_at = datetime('now'), fetched = ?, kept = ?, inserted = ?, "
+        "notified = ?, source_errors = ?, per_source = ?, error_detail = ? WHERE id = ?",
+        (
+            fetch.fetched,
+            len(fetch.jobs),
+            inserted,
+            notified,
+            len(fetch.errors),
+            json.dumps(fetch.per_source),
+            json.dumps(fetch.errors) if fetch.errors else None,
+            run_id,
+        ),
+    )
+    connection.commit()
     connection.close()
 
 
@@ -243,7 +300,7 @@ def seed():
     only alerts on jobs that appear AFTER setup."""
     init_db()
     connection = get_connection()
-    seen = _fetch_all()
+    seen = _fetch_all().jobs
     for j in seen:
         connection.execute(
             "INSERT OR IGNORE INTO jobs(source, external_id, title, company, description, url, location, status) "

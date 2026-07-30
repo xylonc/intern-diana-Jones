@@ -42,11 +42,13 @@ class GreenhouseSource(Source):
     def fetch(self) -> list[Job]:
         """Fetch + normalize jobs across every configured board."""
         jobs: list[Job] = []
+        self.errors = []
         for board in self.boards:
             try:
                 jobs.extend(self._fetch_board(board))
             except Exception as e:
                 # one dead/invalid board token must not crash the whole run
+                self.errors.append(f"greenhouse/{board}: {type(e).__name__}")
                 print(f"[greenhouse] failed to fetch {board!r}: {type(e).__name__}: {e}")
         return jobs
 

@@ -39,6 +39,10 @@ class Job:
 
 
 class Source(ABC):
+    # Populated by fetch(). Lets the caller tell "0 jobs because nothing matched"
+    # apart from "0 jobs because the API failed" -- both otherwise look identical.
+    errors: list[str]
+
     @abstractmethod
     def fetch(self) -> list[Job]:
         pass

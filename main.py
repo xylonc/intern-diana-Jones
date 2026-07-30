@@ -1,4 +1,5 @@
 from bot.pipeline import run , seed , register
+from bot.health import send_health
 import sys
 
 if __name__ == "__main__":
@@ -7,5 +8,7 @@ if __name__ == "__main__":
         seed()
     elif command == "register":
         register()
+    elif command == "health":
+        send_health()
     else:
         run()

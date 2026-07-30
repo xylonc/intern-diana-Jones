@@ -59,6 +59,24 @@ def init_db() -> None:
         conn.execute(
             "ALTER TABLE users ADD COLUMN joined_at_job_id INTEGER NOT NULL DEFAULT 0"
         )
+    # One row per pipeline pass. finished_at IS NULL means the run started but
+    # never completed -- the signal that separates "crashed" from "never ran".
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS runs (
+            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            started_at    TEXT NOT NULL DEFAULT (datetime('now')),
+            finished_at   TEXT,
+            fetched       INTEGER NOT NULL DEFAULT 0,
+            kept          INTEGER NOT NULL DEFAULT 0,
+            inserted      INTEGER NOT NULL DEFAULT 0,
+            notified      INTEGER NOT NULL DEFAULT 0,
+            source_errors INTEGER NOT NULL DEFAULT 0,
+            per_source    TEXT,
+            error_detail  TEXT
+        )
+        """
+    )
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS notifications (

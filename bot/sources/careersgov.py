@@ -170,15 +170,18 @@ class CareersGovSource(Source):
         logged with a token-free message and returns [] so Greenhouse, Lever and
         Ashby still complete. Individual malformed records are skipped, not fatal.
         """
+        self.errors = []
         try:
             resp = requests.get(self.data_url, timeout=30)
             resp.raise_for_status()
             data = resp.json()
         except Exception as e:
+            self.errors.append(f"careersgov: {type(e).__name__}")
             print(f"[careersgov] fetch failed: {type(e).__name__}: {e}")
             return []
 
         if not isinstance(data, list):
+            self.errors.append("careersgov: body is not a JSON list")
             print("[careersgov] fetch failed: response body is not a JSON list")
             return []
 

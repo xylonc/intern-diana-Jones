@@ -159,7 +159,8 @@ internship to every subscriber on the first run. Follow this order:
 
 ## Database
 
-Three tables (plus a small `meta` key/value table for the Telegram poll cursor):
+Four tables (plus a small `meta` key/value table for the Telegram poll cursor
+and the health alert cooldown):
 
 - **`jobs`** — the catalogue of seen postings. `UNIQUE(source, external_id)` is
   the dedup key. A `status` column gates the pipeline: rows default to `new`, or
@@ -172,6 +173,12 @@ Three tables (plus a small `meta` key/value table for the Telegram poll cursor):
   comma-separated keywords.
 - **`notifications`** — a join table between users and jobs with a composite
   primary key, which doubles as the per-user send-dedup guard.
+- **`runs`** — one row per pipeline pass, recording the funnel
+  (`fetched` → `kept` → `inserted` → `notified`) and per-source counts. The row
+  is written *before* the work and finalised after, so `finished_at IS NULL`
+  means the run started and died — which is what lets the health check tell a
+  crash apart from a cron that never fired. Rows older than
+  `HEALTH_RETENTION_DAYS` are pruned by the health command.
 
 ---
 
@@ -258,6 +265,7 @@ interactive path and the batch path have different latency needs:
 |-----|---------|---------|----------------|
 | Registration | `python main.py register` | frequent (e.g. every 1 min) | poll Telegram for `/start` and `/keyword`, reply quickly |
 | Pipeline | `python main.py` | infrequent (e.g. every 15–30 min) | fetch boards, match, send alerts |
+| Health digest | `python main.py health` | daily | report the funnel + 24h totals to the admin chat |
 
 **Critical rule:** only the registration job may poll Telegram for incoming
 updates. The Telegram poll cursor (`tg_offset`) has a single-owner contract — if
@@ -268,13 +276,78 @@ entry point.
 Example crontab:
 
 ```cron
-* * * * *   cd /path/to/bot && .venv/bin/python main.py register >> register.log 2>&1
+* * * * *    cd /path/to/bot && .venv/bin/python main.py register >> register.log 2>&1
 */15 * * * * cd /path/to/bot && .venv/bin/python main.py >> pipeline.log 2>&1
+0 9 * * *    cd /path/to/bot && .venv/bin/python main.py health >> health.log 2>&1
 ```
 
-Because both jobs share one SQLite file, set a busy timeout (and optionally WAL
+Because these jobs share one SQLite file, set a busy timeout (and optionally WAL
 mode) in the connection so a writer waits briefly for the lock instead of
 raising `database is locked` on contention.
+
+---
+
+## Health check
+
+Long silences from the bot are ambiguous: it could be working with nothing to
+report, or dead. `python main.py health` resolves that by reporting to the admin
+chat only (`TELEGRAM_CHAT_ID`), never to subscribers:
+
+```
+🩺 intern-bot health
+
+Last run: 30/07 13:39 (14 min ago) ✅
+Runs in 24h: 48 · unfinished: 0
+
+Last run: fetched 62 → kept 56 → new 2 → notified 3
+Per source (fetched→kept): ashby 0→0 · careersgov 56→56 · greenhouse 6→0 · lever 0→0
+
+24h totals: fetched 2976 · new 17 · notified 22
+Subscribers: 3
+```
+
+Reading the funnel:
+
+| Stage | Meaning |
+|-------|---------|
+| `fetched` | returned by the sources, after their own intern filters |
+| `kept` | survived the Singapore location gate |
+| `new` | genuinely new postings (the rest were already known) |
+| `notified` | alert rows written this pass |
+
+`fetched→kept` per source is what makes a dead board visible. The worldwide ATS
+boards routinely keep 0 (few Singapore roles), so only the *fetched* number
+distinguishes "nothing in SG today" from "the slug is broken".
+
+It reads recorded history from `runs` and never re-fetches the boards — a live
+probe would report "sources OK" even if the pipeline cron had been dead for a
+week. It also never calls `getUpdates`, keeping the `tg_offset` single-owner
+contract intact.
+
+It runs once a day and always sends, so the message itself is the proof of life.
+Any of these problems is listed at the top of the report, above the numbers:
+
+- no completed run in `HEALTH_STALE_HOURS` (default 3)
+- runs started but never finished
+- a source reported a fetch error
+- a source fetched 0 after producing results earlier in the day
+
+Tunables (all optional, with defaults): `HEALTH_STALE_HOURS`,
+`HEALTH_RETENTION_DAYS`, `HEALTH_TZ_OFFSET_HOURS` (default 8 — timestamps are
+stored UTC and shifted for display). If `TELEGRAM_CHAT_ID` is unset the report
+prints to stdout instead of sending, which is what the cron log captures.
+
+> Note: with one report a day, you learn about a breakage up to 24h after it
+> happens. If that's too slow later, add a second cron running the same command
+> more often — but gate it on `anomalies()` being non-empty and add a repeat
+> suppression window first, or a bot that dies overnight will send you one
+> message per check.
+
+> ⚠️ **This is not a true dead-man's switch.** Every cron runs on the same box,
+> so if the VPS or its network dies, no health message arrives either. The
+> *absence* of the daily digest is then the only signal, and you have to notice
+> it. A real watchdog needs an off-box pinger (healthchecks.io, UptimeRobot)
+> that the pipeline calls on success.
 
 ---
 

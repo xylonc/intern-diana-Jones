@@ -18,11 +18,13 @@ class AshbySource(Source):
 
     def fetch(self) -> list[Job]:
         jobs: list[Job] = []
+        self.errors = []
         for board in self.boards:
             try:
                 jobs.extend(self._fetch_board(board))
             except Exception as e:
                 # one dead/invalid board name must not crash the whole run
+                self.errors.append(f"ashby/{board}: {type(e).__name__}")
                 print(f"[ashby] failed to fetch {board!r}: {type(e).__name__}: {e}")
         return jobs
 
