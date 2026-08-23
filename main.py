@@ -1,4 +1,4 @@
-from bot.pipeline import run , seed , register
+from bot.pipeline import run , seed , register , UnknownSourceError
 from bot.health import send_health
 import sys
 
@@ -10,5 +10,14 @@ if __name__ == "__main__":
         register()
     elif command == "health":
         send_health()
-    else:
+    elif command is None:
         run()
+    else:
+        # Any other argument names a source to run on its own: `main.py workday`.
+        # An unrecognised name exits non-zero rather than fetching nothing, so a
+        # typo'd cron entry fails loudly instead of looking like a quiet pass.
+        try:
+            run(only={command})
+        except UnknownSourceError as e:
+            print(f"error: {e}", file=sys.stderr)
+            sys.exit(1)

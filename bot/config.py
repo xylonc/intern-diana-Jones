@@ -68,3 +68,14 @@ CAREERSGOV_DATA_URL = os.getenv(
     "opengovsg/careersgovsg-jobs-data/"
     "main/data/job-listings.json",
 )
+
+# Workday. OFF by default for the same reason as Careers@Gov, only more so: a
+# single Workday tenant carries 1000+ open postings, so an un-seeded first run
+# would blast its entire intern backlog to every subscriber. Audit with
+# verify_workday.py, then seed, then enable.
+#
+# Tenants are triples (tenant/dc/site), not single-token slugs, so they live in
+# a file rather than a comma-separated env var. Read them off a company's
+# careers URL: https://<tenant>.<dc>.myworkdayjobs.com/<locale>/<site>
+WORKDAY_ENABLED = _bool("WORKDAY_ENABLED", False)
+WORKDAY_TENANTS_FILE = os.getenv("WORKDAY_TENANTS_FILE", "workday.txt")

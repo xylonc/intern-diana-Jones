@@ -7,12 +7,15 @@ from bot.sources.greenhouse import GreenhouseSource
 from bot.sources.lever import LeverSource
 from bot.sources.ashby import AshbySource
 from bot.sources.careersgov import CareersGovSource
+from bot.sources.workday import WorkdaySource, parse_tenants
 from bot.config import (
     GREENHOUSE_BOARDS,
     LEVER_COMPANIES,
     ASHBY_BOARDS,
     CAREERSGOV_ENABLED,
     CAREERSGOV_DATA_URL,
+    WORKDAY_ENABLED,
+    WORKDAY_TENANTS_FILE,
 )
 from bot.scoring import matches
 from bot.sources.base import Job
@@ -55,32 +58,138 @@ class FetchResult:
     errors: list[str] = field(default_factory=list)
 
 
-def _fetch_all() -> FetchResult:
+def _known_workday_ids() -> set[str]:
+    """externalPaths already stored for the Workday source.
+
+    Lets WorkdaySource skip a detail request per posting we've already recorded.
+    The source stays DB-free on purpose, so the lookup lives here. A failure
+    yields an empty set: the cost is redundant fetches, never a missed job.
+    """
+    try:
+        connection = get_connection()
+    except Exception as e:
+        print(f"[workday] known-id lookup failed: {type(e).__name__}: {e}")
+        return set()
+    try:
+        rows = connection.execute(
+            "SELECT external_id FROM jobs WHERE source = 'workday'"
+        ).fetchall()
+        return {row["external_id"] for row in rows}
+    except Exception as e:
+        print(f"[workday] known-id lookup failed: {type(e).__name__}: {e}")
+        return set()
+    finally:
+        connection.close()
+
+
+class UnknownSourceError(ValueError):
+    """A requested source name is not configured, or its feature flag is off."""
+
+
+def _source_factories() -> dict[str, callable]:
+    """Every source enabled by config, as name -> zero-arg constructor.
+
+    Factories rather than instances: validating a name must not pay the cost of
+    building a source we may not run (WorkdaySource reads the tenant file and
+    queries the DB). Keys match _source_name() -- tests/test_partial_runs.py
+    pins that so the two can't drift.
+    """
+    factories: dict[str, callable] = {
+        "greenhouse": lambda: GreenhouseSource(GREENHOUSE_BOARDS),
+        "lever": lambda: LeverSource(LEVER_COMPANIES),
+        "ashby": lambda: AshbySource(ASHBY_BOARDS),
+    }
+    if CAREERSGOV_ENABLED:
+        factories["careersgov"] = lambda: CareersGovSource(CAREERSGOV_DATA_URL)
+    if WORKDAY_ENABLED:
+        factories["workday"] = lambda: WorkdaySource(
+            parse_tenants(WORKDAY_TENANTS_FILE), _known_workday_ids()
+        )
+    return factories
+
+
+def _select_sources(factories: dict[str, callable],
+                    only: set[str] | None) -> list[str]:
+    """Resolve `only` against what is actually enabled, or raise.
+
+    An unmatched name is an error, never an empty run: "fetched nothing because
+    the flag is off" and "fetched nothing because there was nothing" look
+    identical downstream, and only one of them is a misconfiguration.
+    """
+    if only is None:
+        return list(factories)
+    unknown = sorted(set(only) - set(factories))
+    if unknown:
+        raise UnknownSourceError(
+            f"unknown or disabled source(s): {', '.join(unknown)}. "
+            f"Enabled right now: {', '.join(sorted(factories)) or '(none)'}. "
+            f"An off-by-default source needs its flag set (e.g. WORKDAY_ENABLED=true)."
+        )
+    return [name for name in factories if name in only]
+
+
+def _fetch_all(only: set[str] | None = None) -> FetchResult:
     """Fetch + normalize jobs from every configured source.
 
-    Greenhouse / Lever / Ashby are always on; Careers@Gov is appended only when
-    CAREERSGOV_ENABLED is true (audit + seed before enabling -- see README)."""
-    sources = [
-        GreenhouseSource(GREENHOUSE_BOARDS),
-        LeverSource(LEVER_COMPANIES),
-        AshbySource(ASHBY_BOARDS),
-    ]
-    if CAREERSGOV_ENABLED:
-        sources.append(CareersGovSource(CAREERSGOV_DATA_URL))
-
+    Greenhouse / Lever / Ashby are always on; Careers@Gov and Workday are
+    included only when their flags are true (audit + seed before enabling --
+    see README). `only` restricts the pass to the named sources so an expensive
+    source can run on its own cron cadence; None means every enabled source,
+    which is what seed() and a bare `main.py` want."""
+    factories = _source_factories()
     result = FetchResult()
-    for src in sources:
+    for name in _select_sources(factories, only):
+        src = factories[name]()
         fetched = src.fetch()
         result.errors.extend(getattr(src, "errors", []))
         result.fetched += len(fetched)
         # source-aware location filter (SG-only for worldwide boards, bypass for Careers@Gov)
         kept = [j for j in fetched if _location_allowed(j)]
         result.jobs.extend(kept)
-        # Both numbers, because kept alone can't diagnose a source: the worldwide
-        # boards legitimately keep 0 most passes, so only the fetched count
-        # distinguishes "nothing in Singapore today" from "the board is dead".
-        result.per_source[_source_name(src)] = {"fetched": len(fetched), "kept": len(kept)}
+        # Three numbers, because none of them alone can diagnose a source:
+        #   raw     -- postings SEEN, before cache/intern/location filtering.
+        #              This is the liveness signal: Workday drops already-known
+        #              postings before returning them, so a healthy tenant
+        #              legitimately returns 0 and only `raw` still separates
+        #              "nothing new today" from "the board is dead".
+        #   fetched -- what the source handed back to the pipeline.
+        #   kept    -- survivors of the location gate; the worldwide boards
+        #              legitimately keep 0 most passes.
+        # Which KEYS are present also records which sources this run covered --
+        # health.anomalies() reads that to tell "not run" from "returned zero".
+        result.per_source.update(_breakdown(src, name, fetched, kept))
     return result
+
+
+def _breakdown(src, name: str, fetched: list[Job],
+               kept: list[Job]) -> dict[str, dict]:
+    """Per-key counters for one source's pass.
+
+    A source may split itself across sub-keys by exposing `breakdown` (what it
+    SAW per key, which only it knows) and `report_key` (which key a returned job
+    belongs to). Workday does, one key per tenant, so a single dead bank cannot
+    hide behind three live ones. Sources that don't opt in report one key -- and
+    since they return everything they saw, raw == fetched for them.
+    """
+    seen = getattr(src, "breakdown", None)
+    key_of = getattr(src, "report_key", None)
+    # Checked by type, not truthiness: a source that doesn't opt in must fall
+    # through to the single-key form rather than produce an empty breakdown,
+    # which health.py would read as "this run covered nothing".
+    if not isinstance(seen, dict) or not seen or not callable(key_of):
+        return {name: {"raw": len(fetched), "fetched": len(fetched), "kept": len(kept)}}
+
+    entries = {
+        key: {"raw": info.get("raw", 0), "fetched": 0, "kept": 0,
+              **({"truncated": True} if info.get("truncated") else {})}
+        for key, info in seen.items()
+    }
+    for jobs, field_name in ((fetched, "fetched"), (kept, "kept")):
+        for job in jobs:
+            entry = entries.get(key_of(job))
+            if entry is not None:
+                entry[field_name] += 1
+    return entries
 
 
 def _source_name(src) -> str:
@@ -179,7 +288,12 @@ def register():
         connection.close()
 
 
-def run():
+def run(only: set[str] | None = None):
+    # Validated before ANY side effect -- no DB file, no runs row. A bad source
+    # name must not leave an unfinished run behind for the health check to read
+    # as "crashing mid-pass".
+    _select_sources(_source_factories(), only)
+
     init_db()
     connection = get_connection()
 
@@ -190,7 +304,7 @@ def run():
     run_id = connection.execute("INSERT INTO runs DEFAULT VALUES").lastrowid
     connection.commit()
 
-    fetch = _fetch_all()
+    fetch = _fetch_all(only)
     changes_before = connection.total_changes
     for j in fetch.jobs:
         connection.execute(

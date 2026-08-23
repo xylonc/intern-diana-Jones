@@ -1,0 +1,8 @@
+# Workday tenants to audit, one per line: tenant/dc/site
+# Read these off a company's careers URL:
+#   https://<tenant>.<dc>.myworkdayjobs.com/<locale>/<site>
+# All UNVERIFIED guesses -- a non-200 here is a finding, not a bug.
+mastercard/wd1/Campus
+gxs/wd3/GXS
+ocbc/wd102/External
+uobgroup/wd3/UOBExternal

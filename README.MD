@@ -157,6 +157,86 @@ internship to every subscriber on the first run. Follow this order:
 > prevents.
 
 
+## Workday (banks / fintech)
+
+Workday is an **optional, off-by-default** source covering the large Singapore
+banking and fintech employers whose careers sites the ATS boards above can't
+read (OCBC, UOB, GXS, Visa, Mastercard, …). Like Careers@Gov it differs from the
+ATS boards in deliberate ways:
+
+- **Tenants are triples, not slugs.** Every other source keys on a single token
+  (`stripe`, `airwallex`). Workday needs `tenant/dc/site` — read straight off the
+  employer's careers URL, `https://<tenant>.<dc>.myworkdayjobs.com/<locale>/<site>`.
+  Because a triple doesn't fit a comma-separated env var comfortably, tenants
+  live in **`workday.txt`** (one per line, `#` comments allowed); the path is
+  overridable with `WORKDAY_TENANTS_FILE`. A malformed line is logged and
+  skipped, never fatal.
+- **Internship detection is title-only.** `jobPostingInfo.timeType` reads
+  **"Full time"** on confirmed internships, so the structured field cannot be
+  trusted. Only a whole-word `intern`/`internship` in the *title* qualifies. The
+  description is deliberately not scanned, for the same reason as Careers@Gov.
+- **Two requests per intern, not one.** The list endpoint returns no description
+  and no reliable location, so each intern-titled posting gets a follow-up detail
+  fetch. Non-intern postings never cost a second request. Postings already in
+  `jobs.db` skip the detail fetch entirely.
+- **Singapore normalisation happens in the source, not the pipeline.** Two tests
+  are applied and **both** are needed: `country.descriptor == "Singapore"`, and
+  `"singapore"` appearing in the location string. UOB roles read
+  `'Central Region (City Area)'` with no country name in the location at all and
+  are rescued only by the first; one OCBC role has no `country` field at all and
+  is rescued only by the second. `pipeline._location_allowed` is untouched — the
+  source hands it a location string that already contains "Singapore".
+- **`external_id` is `externalPath`.** The opaque `jobPostingInfo.id` is stabler
+  but exists only in the detail payload, so it can't key the cache that skips
+  that request. The trade-off: editing a requisition's title can change its
+  `externalPath` and re-alert the role once — a bounded duplicate, never a missed
+  role, consistent with the send-then-log ordering described above.
+- **Failure isolation per tenant.** A dead triple logs
+  `workday/<tenant>: <ErrorType>` and the other tenants still run; a single
+  unreadable posting is skipped without sinking its tenant.
+
+Audit any candidate triple before adding it — `verify_workday.py` is read-only
+and never touches the database:
+
+```bash
+python verify_workday.py                    # every tenant in workday.txt
+python verify_workday.py --tenant ocbc      # one tenant
+python verify_workday.py --detail           # dump the detail payload fields
+```
+
+### Enabling Workday (audit + seed first)
+
+> ⚠️ **Seeding matters more here than anywhere else.** A Greenhouse board carries
+> a few dozen postings; a single Workday tenant carries **1000+** (OCBC 1030, UOB
+> 1038 at time of writing). Enabling without seeding would push that entire
+> intern backlog to every subscriber at once.
+
+1. Deploy with the source still off:
+   ```ini
+   WORKDAY_ENABLED=false
+   ```
+2. Put the tenant triples in `workday.txt`:
+   ```
+   ocbc/wd102/External
+   uobgroup/wd3/UOBExternal
+   ```
+3. Audit them (read-only — never writes the DB or sends messages):
+   ```bash
+   python verify_workday.py
+   ```
+4. Confirm each tenant reports `fetched N of N` (**not** a truncated `N+`) and a
+   sane intern count.
+5. Turn the source on:
+   ```ini
+   WORKDAY_ENABLED=true
+   ```
+6. **Seed the backlog before the first normal run:**
+   ```bash
+   python main.py seed
+   ```
+7. Start / restart the scheduled pipeline as usual.
+
+
 ## Database
 
 Four tables (plus a small `meta` key/value table for the Telegram poll cursor
@@ -265,7 +345,21 @@ interactive path and the batch path have different latency needs:
 |-----|---------|---------|----------------|
 | Registration | `python main.py register` | frequent (e.g. every 1 min) | poll Telegram for `/start` and `/keyword`, reply quickly |
 | Pipeline | `python main.py` | infrequent (e.g. every 15–30 min) | fetch boards, match, send alerts |
+| Workday | `python main.py workday` | hourly, off-peak minute | fetch Workday tenants only, on their own slower cadence |
 | Health digest | `python main.py health` | daily | report the funnel + 24h totals to the admin chat |
+
+`python main.py <source>` runs a **partial pass**: it fetches only the named
+source and leaves everything downstream untouched — the same dedup, keyword
+matching, notification gating and `runs` row as a full pass. An unrecognised or
+disabled name exits non-zero rather than quietly fetching nothing, so a typo'd
+cron entry fails loudly instead of looking like a healthy empty run.
+
+**Why Workday is separated.** A Workday tenant carries 1000+ postings and the API
+serves 20 per request, so one sweep across four tenants is ~108 requests. On the
+15-minute pipeline cadence that would be ~10,000 requests/day against an API with
+no published contract. Bank internship postings do not move on a 15-minute
+timescale, so Workday runs hourly while the ATS boards keep theirs. Give it a
+non-zero minute so it never lands on the same tick as the `*/15` pipeline run.
 
 **Critical rule:** only the registration job may poll Telegram for incoming
 updates. The Telegram poll cursor (`tg_offset`) has a single-owner contract — if
@@ -278,8 +372,12 @@ Example crontab:
 ```cron
 * * * * *    cd /path/to/bot && .venv/bin/python main.py register >> register.log 2>&1
 */15 * * * * cd /path/to/bot && .venv/bin/python main.py >> pipeline.log 2>&1
+17 * * * *   cd /path/to/bot && .venv/bin/python main.py workday >> workday.log 2>&1
 0 9 * * *    cd /path/to/bot && .venv/bin/python main.py health >> health.log 2>&1
 ```
+
+The Workday job is at minute 17 on purpose: `*/15` fires at :00/:15/:30/:45, so
+an off-grid minute keeps the two out of each other's way on the SQLite lock.
 
 Because these jobs share one SQLite file, set a busy timeout (and optionally WAL
 mode) in the connection so a writer waits briefly for the lock instead of
@@ -400,19 +498,13 @@ requirements.txt
 
 ## Roadmap / non-goals
 
-- **Planned — Workday source.** A future phase will add Workday coverage for the
-  big Singapore fintech/banking employers that this bot currently can't read. It
-  is intentionally **not** built yet, and is a separate effort from the
-  Careers@Gov "workable" links above (Workable ≠ Workday). The plan:
-  - one reusable `WorkdaySource` (not one class per company);
-  - a config file listing selected company tenants/sites;
-  - targeted at Singapore fintech and banking employers;
-  - title-based internship detection, because Workday often labels internships
-    as "Full time";
-  - source-specific Singapore location normalisation;
-  - failure isolation per Workday tenant, like the existing per-board isolation.
-
-  No speculative Workday code, config, or dependencies are added in this phase.
+- **Built — Workday source.** Shipped as an optional, off-by-default source; see
+  [Workday](#workday-banks--fintech) above. It is a separate thing from the
+  Careers@Gov "workable" links (Workable ≠ Workday). Everything originally
+  planned for it is in place: one reusable `WorkdaySource` (not one class per
+  company), tenant triples in `workday.txt`, title-based internship detection,
+  source-specific Singapore location normalisation, and per-tenant failure
+  isolation.
 - **Non-goal:** AI/LLM scoring lives in a *separate* downstream agent that reads
   this bot's SQLite `jobs` table — it is deliberately not embedded here. This bot
   stays keyword-only and deterministic.

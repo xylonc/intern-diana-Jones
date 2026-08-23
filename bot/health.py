@@ -76,14 +76,17 @@ def collect(connection) -> dict:
         """
     ).fetchone()
 
-    # Best each source fetched in 24h -- the baseline a current 0 is judged against.
+    # Most each source SAW in 24h -- the baseline a current 0 is judged against.
+    # Keyed on `raw`, matching the source_dark check: a source that returns
+    # nothing because its cache is warm is alive, and must not set a baseline it
+    # will then fail against.
     best_24h: dict[str, int] = {}
     for row in connection.execute(
         "SELECT per_source FROM runs "
         "WHERE finished_at IS NOT NULL AND started_at >= datetime('now', '-24 hours')"
     ):
         for name, counts in _per_source(row["per_source"]).items():
-            best_24h[name] = max(best_24h.get(name, 0), counts["fetched"])
+            best_24h[name] = max(best_24h.get(name, 0), counts["raw"])
 
     subscribers = connection.execute("SELECT COUNT(*) AS n FROM users").fetchone()["n"]
 
@@ -105,10 +108,16 @@ def _per_source(blob) -> dict[str, dict[str, int]]:
         parsed = json.loads(blob) if blob else {}
     except ValueError:
         return {}
-    return {
-        name: v if isinstance(v, dict) else {"fetched": v, "kept": v}
-        for name, v in parsed.items()
-    }
+
+    out: dict[str, dict[str, int]] = {}
+    for name, value in parsed.items():
+        counts = dict(value) if isinstance(value, dict) else {"fetched": value, "kept": value}
+        # Rows written before `raw` existed: those sources returned everything
+        # they saw, so fetched IS the raw count. Defaulting to 0 instead would
+        # make every historical row read as a dead source.
+        counts.setdefault("raw", counts.get("fetched", 0))
+        out[name] = counts
+    return out
 
 
 def anomalies(snap: dict) -> list[tuple[str, str]]:
@@ -137,21 +146,64 @@ def anomalies(snap: dict) -> list[tuple[str, str]]:
             "⚠️ Source failures: " + ", ".join(snap["errors"]),
         ))
 
-    # A source at 0 that produced jobs earlier today is the silent-death case a
-    # plain job count would hide.
-    # Guarded on a non-empty breakdown: a run with no per_source recorded tells
-    # us nothing about the sources, and must not read as "all of them died".
+    # A source that SAW nothing, having seen postings earlier today, is the
+    # silent-death case a plain job count would hide.
+    #
+    # Judged on `raw` (postings walked), never on `fetched` (postings returned).
+    # Workday drops already-known postings before returning them, so a perfectly
+    # healthy tenant returns 0 on nearly every run; checking `fetched` would fire
+    # this alert hourly. A tenant walking 1037 postings is alive no matter how
+    # many survived the cache; one walking 0 is not.
+    #
+    # ABSENT and ZERO are different facts, and conflating them is a false alarm.
+    # Runs can be partial (`main.py workday` fetches one source on its own cron
+    # cadence), so a name MISSING from per_source means "this run did not cover
+    # that source", while a name PRESENT with fetched 0 means "it ran and came
+    # back empty". Only the latter is an anomaly. Key presence in per_source
+    # already records the coverage, so this needs no schema column.
+    # The `if per_source` guard is subsumed: an empty breakdown tells us nothing
+    # about any source, and now skips every name for exactly that reason.
+    per_source = snap["per_source"]
     dark = [
         name for name, best in snap["best_24h"].items()
-        if best > 0 and snap["per_source"].get(name, {}).get("fetched", 0) == 0
-    ] if snap["per_source"] else []
+        if best > 0
+        and name in per_source
+        and per_source[name].get("raw", 0) == 0
+    ]
     if dark:
         found.append((
             "source_dark",
-            "⚠️ Returned nothing this run but had results in 24h: " + ", ".join(sorted(dark)),
+            "⚠️ Saw nothing this run but had postings in 24h: " + ", ".join(sorted(dark)),
+        ))
+
+    # An incomplete sweep reports a clean number that happens to be wrong, which
+    # is worse than an obvious failure -- the counts below it are lower bounds.
+    truncated = sorted(name for name, counts in per_source.items()
+                       if counts.get("truncated"))
+    if truncated:
+        found.append((
+            "source_truncated",
+            "⚠️ Incomplete sweep (hit the page cap, counts are lower bounds): "
+            + ", ".join(f"{name} stopped at {per_source[name].get('raw', 0)}"
+                        for name in truncated),
         ))
 
     return found
+
+
+def _scope(snap: dict) -> str:
+    """" (workday only)" when the last run was partial, else "".
+
+    Runs can cover a subset of sources (`main.py workday`), which would otherwise
+    make the funnel line read as a whole-pipeline pass. Derived from per_source
+    keys -- the same coverage record source_dark uses. Sub-keys collapse to their
+    source, so four Workday tenants read as "workday", not four names.
+    """
+    covered = {name.split(":", 1)[0] for name in snap["per_source"]}
+    known = {name.split(":", 1)[0] for name in snap["best_24h"]}
+    if covered and known and covered < known:
+        return f" ({', '.join(sorted(covered))} only)"
+    return ""
 
 
 def format_report(snap: dict, found: list[tuple[str, str]]) -> str:
@@ -170,17 +222,18 @@ def format_report(snap: dict, found: list[tuple[str, str]]) -> str:
         lines.append(f"Runs in 24h: {snap['started_24h']} · unfinished: {snap['unfinished']}")
         lines.append("")
         lines.append(
-            f"Last run: fetched {last['fetched']} → kept {last['kept']} → "
+            f"Last run{_scope(snap)}: fetched {last['fetched']} → kept {last['kept']} → "
             f"new {last['inserted']} → notified {last['notified']}"
         )
         if snap["per_source"]:
-            lines.append(
-                "Per source (fetched→kept): "
-                + " · ".join(
-                    f"{n} {c['fetched']}→{c['kept']}"
-                    for n, c in sorted(snap["per_source"].items())
+            # One line per key: Workday reports per tenant, so this list grows
+            # with the tenant count and no longer fits a single readable line.
+            lines.append("Per source (saw→fetched→kept):")
+            for name, counts in sorted(snap["per_source"].items()):
+                mark = " ⚠️ truncated" if counts.get("truncated") else ""
+                lines.append(
+                    f"  {name} {counts['raw']}→{counts['fetched']}→{counts['kept']}{mark}"
                 )
-            )
         totals = snap["totals"]
         lines.append("")
         lines.append(
