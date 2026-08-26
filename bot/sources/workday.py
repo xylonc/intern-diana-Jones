@@ -174,9 +174,13 @@ class WorkdaySource(Source):
     """Fetches internship postings from one or more public Workday tenants.
 
     `known_external_ids` is an optimisation, not a correctness mechanism: any
-    externalPath already in jobs.db is skipped before its detail request and
-    dropped from the result, because INSERT OR IGNORE would discard it anyway.
-    Pass None/empty to fetch everything (what seed() and verify_workday.py want).
+    externalPath in it is skipped before its detail request and dropped from the
+    result, because fetching it again cannot change any outcome. The pipeline
+    fills it from two populations -- postings already stored in jobs.db (which
+    INSERT OR IGNORE would discard) and postings the location gate recently
+    rejected (which would be dropped again) -- and the per-tenant `skipped_known`
+    counter below covers both. Pass None/empty to fetch everything (what seed()
+    and verify_workday.py want).
 
     The source never touches the database itself -- the pipeline owns DB access
     and passes the set in. That purity is why verify_boards.py and seed() can

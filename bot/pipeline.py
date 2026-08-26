@@ -58,12 +58,79 @@ class FetchResult:
     errors: list[str] = field(default_factory=list)
 
 
-def _known_workday_ids() -> set[str]:
-    """externalPaths already stored for the Workday source.
+WORKDAY_SKIPPED_KEY = "workday_skipped"
+WORKDAY_SKIPPED_SINCE_KEY = "workday_skipped_since"
 
-    Lets WorkdaySource skip a detail request per posting we've already recorded.
-    The source stays DB-free on purpose, so the lookup lives here. A failure
-    yields an empty set: the cost is redundant fetches, never a missed job.
+# Non-SG interns never reach `jobs`, so they'd otherwise cost a detail GET every
+# run forever (Mastercard alone: 27 wasted requests a pass). Remembering them in
+# `meta` fixes that, but a requisition CAN be relocated to Singapore, and a path
+# remembered permanently would make that move invisible until the req is
+# reposted under a new externalPath. So the blob is dropped weekly: the cost is
+# one redundant sweep of detail fetches every seven days, against never noticing
+# a relocation. The window is fixed, not sliding -- the timestamp is written when
+# the blob is cleared, never when paths are appended, or a busy source would keep
+# pushing expiry out of reach.
+WORKDAY_SKIPPED_TTL_SECONDS = 7 * 24 * 3600
+
+
+def _load_workday_skips(connection) -> set[str]:
+    """Location-gate rejects still inside the TTL, clearing the blob when it expires.
+
+    Every failure path returns an empty set, never a populated one: an unreadable
+    blob must degrade to fetching everything (wasted requests) rather than
+    skipping everything (missed jobs).
+    """
+    now = int(time.time())
+    try:
+        since = int(get_meta(connection, WORKDAY_SKIPPED_SINCE_KEY))
+    except (TypeError, ValueError):
+        since = 0                    # never set, or corrupt -> force a refresh
+    if now - since >= WORKDAY_SKIPPED_TTL_SECONDS:
+        set_meta(connection, WORKDAY_SKIPPED_KEY, "[]")
+        set_meta(connection, WORKDAY_SKIPPED_SINCE_KEY, str(now))
+        connection.commit()
+        return set()
+
+    try:
+        parsed = json.loads(get_meta(connection, WORKDAY_SKIPPED_KEY) or "[]")
+    except ValueError:
+        return set()
+    if not isinstance(parsed, list):
+        return set()
+    return {p for p in parsed if isinstance(p, str) and p}
+
+
+def _record_workday_skips(paths: set[str]) -> None:
+    """Remember externalPaths the location gate just dropped."""
+    if not paths:
+        return
+    try:
+        connection = get_connection()
+    except Exception as e:
+        print(f"[workday] skip-cache write failed: {type(e).__name__}: {e}")
+        return
+    try:
+        merged = _load_workday_skips(connection) | paths
+        set_meta(connection, WORKDAY_SKIPPED_KEY, json.dumps(sorted(merged)))
+        if get_meta(connection, WORKDAY_SKIPPED_SINCE_KEY) is None:
+            set_meta(connection, WORKDAY_SKIPPED_SINCE_KEY, str(int(time.time())))
+        connection.commit()
+        print(f"[workday] location-skipped {len(paths)} new path(s); "
+              f"{len(merged)} remembered until the weekly clear")
+    except Exception as e:
+        print(f"[workday] skip-cache write failed: {type(e).__name__}: {e}")
+    finally:
+        connection.close()
+
+
+def _known_workday_ids() -> set[str]:
+    """externalPaths WorkdaySource can skip the detail request for.
+
+    Two reasons a path is here: it is already stored in `jobs`, or the location
+    gate rejected it recently. Both mean re-fetching its detail payload cannot
+    change any outcome. The source stays DB-free on purpose, so both lookups live
+    here. A failure yields an empty set: the cost is redundant fetches, never a
+    missed job.
     """
     try:
         connection = get_connection()
@@ -74,7 +141,7 @@ def _known_workday_ids() -> set[str]:
         rows = connection.execute(
             "SELECT external_id FROM jobs WHERE source = 'workday'"
         ).fetchall()
-        return {row["external_id"] for row in rows}
+        return {row["external_id"] for row in rows} | _load_workday_skips(connection)
     except Exception as e:
         print(f"[workday] known-id lookup failed: {type(e).__name__}: {e}")
         return set()
@@ -144,8 +211,14 @@ def _fetch_all(only: set[str] | None = None) -> FetchResult:
         result.errors.extend(getattr(src, "errors", []))
         result.fetched += len(fetched)
         # source-aware location filter (SG-only for worldwide boards, bypass for Careers@Gov)
-        kept = [j for j in fetched if _location_allowed(j)]
+        kept, dropped = [], []
+        for job in fetched:
+            (kept if _location_allowed(job) else dropped).append(job)
         result.jobs.extend(kept)
+        if name == "workday":
+            # Workday-specific because only Workday pays a per-posting request to
+            # learn a location; the other sources get it free in their listing.
+            _record_workday_skips({j.external_id for j in dropped})
         # Three numbers, because none of them alone can diagnose a source:
         #   raw     -- postings SEEN, before cache/intern/location filtering.
         #              This is the liveness signal: Workday drops already-known
