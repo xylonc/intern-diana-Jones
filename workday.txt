@@ -7,3 +7,5 @@ gxs/wd3/GXS
 ocbc/wd102/External
 uobgroup/wd3/UOBExternal
 dbs/wd3/DBS_Careers
+razer/wd3/Careers
+mufgub/wd3/MUFG-Careers
