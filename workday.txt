@@ -9,3 +9,5 @@ uobgroup/wd3/UOBExternal
 dbs/wd3/DBS_Careers
 razer/wd3/Careers
 mufgub/wd3/MUFG-Careers
+juliusbaer/wd3/External
+juliusbaer/wd3/Internships
