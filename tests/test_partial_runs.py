@@ -52,6 +52,7 @@ class SourceFactoryTest(unittest.TestCase):
         # so a rename of a source class must not silently desync the two.
         with patch.object(pipeline, "CAREERSGOV_ENABLED", True), \
              patch.object(pipeline, "WORKDAY_ENABLED", True), \
+             patch.object(pipeline, "WORKDAY_REQUEST_DELAY", 0), \
              patch.object(pipeline, "parse_tenants", return_value=[]), \
              patch.object(pipeline, "_known_workday_ids", return_value=set()):
             for name, factory in _source_factories().items():
@@ -95,6 +96,7 @@ class FetchAllSelectionTest(unittest.TestCase):
         mocks = _fake_sources()
         with patch.object(pipeline, "CAREERSGOV_ENABLED", False), \
              patch.object(pipeline, "WORKDAY_ENABLED", True), \
+             patch.object(pipeline, "WORKDAY_REQUEST_DELAY", 0), \
              patch.object(pipeline, "parse_tenants", return_value=[]), \
              patch.object(pipeline, "_known_workday_ids", return_value=set()):
             result = _fetch_all(only={"workday"})
@@ -177,6 +179,7 @@ class WorkdayPerTenantKeysTest(unittest.TestCase):
         session = _TenantSession(totals)
         with patch.object(pipeline, "CAREERSGOV_ENABLED", False), \
              patch.object(pipeline, "WORKDAY_ENABLED", True), \
+             patch.object(pipeline, "WORKDAY_REQUEST_DELAY", 0), \
              patch.object(pipeline, "parse_tenants", return_value=tenants), \
              patch.object(pipeline, "_known_workday_ids", return_value=set()), \
              patch("bot.sources.workday.requests.Session", return_value=session):
@@ -206,6 +209,7 @@ class WorkdayPerTenantKeysTest(unittest.TestCase):
         session.post = post
         with patch.object(pipeline, "CAREERSGOV_ENABLED", False), \
              patch.object(pipeline, "WORKDAY_ENABLED", True), \
+             patch.object(pipeline, "WORKDAY_REQUEST_DELAY", 0), \
              patch.object(pipeline, "parse_tenants", return_value=[
                  WorkdayTenant("ocbc", "wd102", "External"),
                  WorkdayTenant("dead", "wd3", "Nope")]), \

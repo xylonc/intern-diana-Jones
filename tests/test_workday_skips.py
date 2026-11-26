@@ -92,6 +92,7 @@ class SkipCacheTest(unittest.TestCase):
         session = _Session()
         with patch.object(pipeline, "CAREERSGOV_ENABLED", False), \
              patch.object(pipeline, "WORKDAY_ENABLED", True), \
+             patch.object(pipeline, "WORKDAY_REQUEST_DELAY", 0), \
              patch.object(pipeline, "parse_tenants", return_value=[TENANT]), \
              patch("bot.sources.workday.requests.Session", return_value=session):
             result = _fetch_all(only={"workday"})

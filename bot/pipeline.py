@@ -16,6 +16,8 @@ from bot.config import (
     CAREERSGOV_DATA_URL,
     WORKDAY_ENABLED,
     WORKDAY_TENANTS_FILE,
+    WORKDAY_REQUEST_DELAY,
+    WORKDAY_MAX_PAGES,
 )
 from bot.scoring import matches
 from bot.sources.base import Job
@@ -30,6 +32,10 @@ MAX_KEYWORDS_LEN = 200    # cap on total characters in the stored keyword list
 
 RATE_LIMIT = 5            # max /keyword messages accepted per chat, per window
 RATE_WINDOW = 60          # rate-limit window length, in seconds
+
+# Sources with their own cron entry, left out of a bare `main.py` pass. Polling
+# Workday from both meant ~5 sweeps/hour and every wd3 tenant 429ing.
+OWN_CADENCE = {"workday"}
 
 
 def _location_allowed(job: Job) -> bool:
@@ -170,7 +176,8 @@ def _source_factories() -> dict[str, callable]:
         factories["careersgov"] = lambda: CareersGovSource(CAREERSGOV_DATA_URL)
     if WORKDAY_ENABLED:
         factories["workday"] = lambda: WorkdaySource(
-            parse_tenants(WORKDAY_TENANTS_FILE), _known_workday_ids()
+            parse_tenants(WORKDAY_TENANTS_FILE), _known_workday_ids(),
+            request_delay=WORKDAY_REQUEST_DELAY, max_pages=WORKDAY_MAX_PAGES,
         )
     return factories
 
@@ -362,6 +369,8 @@ def register():
 
 
 def run(only: set[str] | None = None):
+    if only is None:
+        only = set(_source_factories()) - OWN_CADENCE
     # Validated before ANY side effect -- no DB file, no runs row. A bad source
     # name must not leave an unfinished run behind for the health check to read
     # as "crashing mid-pass".
