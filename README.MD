@@ -63,7 +63,7 @@ SWE — so it's useful across different tracks, not just one.
 **Greenhouse:** stripe, adyen, thunes, databricks, datadog, cloudflare, twilio,
 gitlab, dropbox, asana, robinhood, coinbase, brex, gusto
 
-**Lever:** nium, spotify, plaid
+**Lever:** nium, spotify
 
 **Ashby:** airwallex, mercury, linear, notion, vercel, ramp, runway, replit,
 supabase, posthog
@@ -421,7 +421,7 @@ interactive path and the batch path have different latency needs:
 | Job | Command | Cadence | Responsibility |
 |-----|---------|---------|----------------|
 | Registration | `python main.py register` | frequent (e.g. every 1 min) | poll Telegram for `/start` and `/keyword`, reply quickly |
-| Pipeline | `python main.py` | infrequent (e.g. every 15–30 min) | fetch boards, match, send alerts |
+| Pipeline | `python main.py` | infrequent (e.g. every 15–30 min) | fetch every enabled source **except Workday**, match, send alerts |
 | Workday | `python main.py workday` | hourly, off-peak minute | fetch Workday tenants only, on their own slower cadence |
 | Health digest | `python main.py health` | daily | report the funnel + 24h totals to the admin chat |
 
@@ -437,6 +437,37 @@ serves 20 per request, so one sweep across four tenants is ~108 requests. On the
 no published contract. Bank internship postings do not move on a 15-minute
 timescale, so Workday runs hourly while the ATS boards keep theirs. Give it a
 non-zero minute so it never lands on the same tick as the `*/15` pipeline run.
+
+**`main.py workday` is the only Workday poller.** A bare `python main.py` skips
+Workday even when `WORKDAY_ENABLED=true` (`OWN_CADENCE` in `bot/pipeline.py`).
+Before that change both cron lines fetched it, so every tenant was swept about
+five times an hour. `python main.py seed` still fetches Workday.
+
+> ⚠️ **wd3 tenants (DBS, UOB, GXS, Razer, MUFG, Julius Baer) are behind a
+> Cloudflare bot challenge.** As of 26 Nov 2026 they return HTTP 429 with an HTML
+> challenge page even on a first, cold request from a fresh IP. That is not a
+> rate limit, and pacing or retrying does not clear it. These show up as
+> `HTTPError 429 (bot challenge)`. Only wd1 (Mastercard) and wd102 (OCBC)
+> currently respond. Getting around the challenge is out of scope; find these
+> employers' roles through another channel.
+
+Within a Workday pass:
+
+- Requests to the same Workday datacenter (`wd3.myworkdayjobs.com`, …) are
+  spaced `WORKDAY_REQUEST_DELAY` seconds apart (default 1.5). Pacing is per
+  datacenter, not per hostname: every tenant has its own subdomain, and the
+  429s clustered by datacenter.
+- A 429 is retried once after `Retry-After` (capped at 60s, 10s if absent). A
+  second 429 fails that tenant **and skips the remaining tenants on the same
+  datacenter** for the pass, logged as `workday/<tenant>: HTTPError 429` and
+  `workday/<tenant>: skipped (wd3.myworkdayjobs.com rate-limited this pass)` (or `bot-challenged`, see above).
+- Paging stops at the reported total, capped at `WORKDAY_MAX_PAGES` (default 100
+  pages = 2000 postings). A sweep cut short by that cap is reported as truncated
+  and treated as incomplete, so keep the cap above the largest tenant.
+
+At 1.5s per request, a pass is roughly (list pages + detail fetches) × 1.5s, plus
+any `Retry-After` waits. The `runs` row's `started_at` / `finished_at` shows the
+real figure.
 
 **Critical rule:** only the registration job may poll Telegram for incoming
 updates. The Telegram poll cursor (`tg_offset`) has a single-owner contract — if

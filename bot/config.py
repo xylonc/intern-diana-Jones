@@ -34,6 +34,13 @@ def _int(name: str, default: int) -> int:
         return default
 
 
+def _float(name: str, default: float) -> float:
+    try:
+        return float(os.getenv(name, "").strip())
+    except ValueError:
+        return default
+
+
 def _bool(name: str, default: bool = False) -> bool:
     """Parse a boolean env var from common true-ish spellings (1/true/yes/on).
 
@@ -125,3 +132,9 @@ CAREERSGOV_DATA_URL = os.getenv(
 # careers URL: https://<tenant>.<dc>.myworkdayjobs.com/<locale>/<site>
 WORKDAY_ENABLED = _bool("WORKDAY_ENABLED", False)
 WORKDAY_TENANTS_FILE = os.getenv("WORKDAY_TENANTS_FILE", "workday.txt")
+# Seconds between requests to the same Workday datacenter. Every wd3 tenant was
+# 429ing on every pass before this existed.
+WORKDAY_REQUEST_DELAY = _float("WORKDAY_REQUEST_DELAY", 1.5)
+# Hard page cap per tenant (20 postings a page). Hitting it marks the tenant
+# incomplete, so it must comfortably exceed the largest tenant (OCBC: 63).
+WORKDAY_MAX_PAGES = _int("WORKDAY_MAX_PAGES", 100)

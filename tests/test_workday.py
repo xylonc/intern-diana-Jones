@@ -206,7 +206,8 @@ class PagingTest(unittest.TestCase):
 
     def test_page_cap_bounds_a_runaway_tenant(self):
         # total lies (never reached) and every page is full -> only MAX_PAGES stops it.
-        postings = [_posting(f"/job/p{i}", f"Role {i}") for i in range(PAGE_LIMIT * 80)]
+        postings = [_posting(f"/job/p{i}", f"Role {i}")
+                    for i in range(PAGE_LIMIT * (MAX_PAGES + 20))]
         session = _FakeSession(postings, {}, total=10**6)
         _run(WorkdaySource([TENANT]), session)
         self.assertEqual(len(session.post_offsets), MAX_PAGES)

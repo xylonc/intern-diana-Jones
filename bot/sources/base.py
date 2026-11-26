@@ -42,6 +42,16 @@ class Job:
 SLUG_SOURCES = {"greenhouse", "lever", "ashby"}
 
 
+def describe_error(e: Exception) -> str:
+    """Exception type plus HTTP status when there is one: "HTTPError 429".
+
+    The bare type made a rate-limit indistinguishable from a dead slug in the
+    health digest. The "<source>/<board>: " prefix callers add is unchanged.
+    """
+    status = getattr(getattr(e, "response", None), "status_code", None)
+    return f"{type(e).__name__} {status}" if status is not None else type(e).__name__
+
+
 def board_key(source: str, configured) -> str:
     """The one canonical spelling of a board, for seeded_boards and BoardResult.
 
@@ -122,7 +132,7 @@ def fetch_slug_boards(source: str, slugs: list[str], fetch_one) -> tuple[list[Bo
                 job.board = key
             results.append(BoardResult(key, ok=True, complete=True, jobs=jobs))
         except Exception as e:
-            err = f"{source}/{slug}: {type(e).__name__}"
+            err = f"{source}/{slug}: {describe_error(e)}"
             errors.append(err)
             print(f"[{source}] failed to fetch {slug!r}: {type(e).__name__}: {e}")
             try:

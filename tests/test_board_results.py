@@ -165,13 +165,17 @@ class WorkdayCompletenessTest(unittest.TestCase):
         r = self._run({"/job/1": self._detail(), "/job/2": {"no": "jobPostingInfo"}})
         self.assertTrue(r.ok and r.complete)
 
-    def test_page_cap_counts_as_complete(self):
+    def test_our_page_cap_is_incomplete(self):
+        # Every page full and total never reached: only OUR cap stops paging, so
+        # postings past it were never read.
         postings = [{"externalPath": f"/job/{i}", "title": "Engineer"} for i in range(20)]
         session = MagicMock()
         session.post.return_value = _resp({"jobPostings": postings, "total": 5000})
         with patch("bot.sources.workday.requests.Session", return_value=session):
-            (r,) = WorkdaySource([self.T]).fetch_boards()
-        self.assertTrue(r.ok and r.complete)
+            (r,) = WorkdaySource([self.T], max_pages=5).fetch_boards()
+        self.assertTrue(r.ok)
+        self.assertFalse(r.complete)
+        self.assertEqual(session.post.call_count, 5)
 
 
 class MigrationKeyConsistencyTest(unittest.TestCase):

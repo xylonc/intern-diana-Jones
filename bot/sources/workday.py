@@ -22,11 +22,12 @@ intern titles, but only cuts volume ~40% and makes us depend on Workday's
 full-text behaviour, which we do not control.
 """
 import re
+import time
 from dataclasses import dataclass
 
 import requests
 
-from bot.sources.base import BoardResult, Job, Source, board_key
+from bot.sources.base import BoardResult, Job, Source, board_key, describe_error
 from bot.sources.careersgov import clean
 
 LIST_URL = "https://{tenant}.{dc}.myworkdayjobs.com/wday/cxs/{tenant}/{site}/jobs"
@@ -38,10 +39,18 @@ PUBLIC_URL = "https://{tenant}.{dc}.myworkdayjobs.com/en-US/{site}{path}"
 # `limit` is capped at 20 server-side; anything larger is rejected with a bare
 # HTTP 400. Offset paging is the only way past 20.
 PAGE_LIMIT = 20
-# OCBC (1030 postings) and UOB (1038) each need 52 pages. The cap exists so a
-# runaway tenant can't hang a run, not as a normal stopping point.
-MAX_PAGES = 60
+# Paging normally stops at the reported total or a short page. The cap exists so
+# a runaway tenant can't hang a run; hitting it means OUR limit cut the sweep
+# short, so the result is incomplete. OCBC needs 63 pages (1242 postings).
+MAX_PAGES = 100
 TIMEOUT = 30      # 30s, not 10s: matches greenhouse.py, slow first byte is common
+
+RETRY_AFTER_DEFAULT = 10.0
+RETRY_AFTER_CAP = 60.0
+
+# Indirection so tests can drive pacing and Retry-After without real waits.
+_sleep = time.sleep
+_clock = time.monotonic
 
 HEADERS = {
     "Content-Type": "application/json",
@@ -53,6 +62,48 @@ HEADERS = {
 }
 
 INTERN_RE = re.compile(r"\b(intern|internship)\b", re.IGNORECASE)
+
+
+class RateLimited(Exception):
+    """A request was still 429 after one Retry-After wait.
+
+    `challenge` marks a 429 that is really a bot-management page (HTML body,
+    no Retry-After) rather than a rate limit. Waiting does not clear those, and
+    the health digest should say which one it is.
+    """
+
+    def __init__(self, msg: str, challenge: bool = False):
+        super().__init__(msg)
+        self.challenge = challenge
+
+
+def _is_challenge(resp) -> bool:
+    headers = getattr(resp, "headers", None) or {}
+    return "text/html" in str(headers.get("Content-Type", "")).lower()
+
+
+def rate_host(t: "Tenant") -> str:
+    """The unit Workday rate-limits on, for pacing and skip-on-429.
+
+    Not the literal hostname: every tenant has its own subdomain
+    (dbs.wd3.myworkdayjobs.com), so per-hostname pacing would never space two
+    tenants apart. The 429s cluster by datacenter -- every wd3 tenant failing
+    while wd102 is fine -- so that is the key.
+    """
+    return f"{t.dc.lower()}.myworkdayjobs.com"
+
+
+def _retry_after(resp) -> float:
+    """Seconds to wait from a 429's Retry-After header (delta-seconds form only).
+
+    An HTTP-date or garbage value falls back to the default rather than raising:
+    a malformed header must not turn a recoverable 429 into a crash.
+    """
+    raw = (getattr(resp, "headers", None) or {}).get("Retry-After")
+    try:
+        return min(max(float(raw), 0.0), RETRY_AFTER_CAP)
+    except (TypeError, ValueError):
+        return RETRY_AFTER_DEFAULT
 
 
 @dataclass(frozen=True)
@@ -187,10 +238,16 @@ class WorkdaySource(Source):
     call sources freely.
     """
 
-    def __init__(self, tenants: list[Tenant], known_external_ids: set[str] | None = None):
+    def __init__(self, tenants: list[Tenant], known_external_ids: set[str] | None = None,
+                 request_delay: float = 0.0, max_pages: int = MAX_PAGES):
         self.tenants = tenants
         self.known_external_ids = known_external_ids or set()
         self.breakdown: dict[str, dict] = {}
+        # Seconds between requests to the same rate_host(). 0 = unpaced; the
+        # pipeline passes WORKDAY_REQUEST_DELAY.
+        self.request_delay = request_delay
+        self.max_pages = max_pages
+        self._last_request: dict[str, float] = {}
 
     @staticmethod
     def report_key(job: Job) -> str:
@@ -222,24 +279,65 @@ class WorkdaySource(Source):
         self.breakdown = {}
         results: list[BoardResult] = []
         session = requests.Session()      # keep cookies across pages
+        # A host that 429s through its retry is left alone for the rest of the
+        # pass: hammering the remaining tenants would only extend the penalty.
+        limited: dict[str, str] = {}      # host -> why
+
+        def failed(t: Tenant, err: str) -> None:
+            self._record(t, raw=0, truncated=False)
+            self.errors.append(err)
+            try:
+                results.append(BoardResult(board_key("workday", t), ok=False, error=err))
+            except ValueError:
+                pass
+
         for t in self.tenants:
+            host = rate_host(t)
+            if host in limited:
+                err = f"workday/{t.tenant}: skipped ({host} {limited[host]} this pass)"
+                print(f"[workday] {err}")
+                failed(t, err)
+                continue
             try:
                 key = board_key("workday", t)
                 jobs, complete = self._fetch_tenant(session, t)
                 for job in jobs:
                     job.board = key
                 results.append(BoardResult(key, ok=True, complete=complete, jobs=jobs))
+            except RateLimited as e:
+                limited[host] = "bot-challenged" if e.challenge else "rate-limited"
+                print(f"[workday] {t.name!r} {limited[host]} after retry: {e}")
+                failed(t, f"workday/{t.tenant}: HTTPError 429"
+                          + (" (bot challenge)" if e.challenge else ""))
             except Exception as e:
                 # one dead triple must not sink the other tenants
-                self._record(t, raw=0, truncated=False)
-                err = f"workday/{t.tenant}: {type(e).__name__}"
-                self.errors.append(err)
                 print(f"[workday] failed to fetch {t.name!r}: {type(e).__name__}: {e}")
-                try:
-                    results.append(BoardResult(board_key("workday", t), ok=False, error=err))
-                except ValueError:
-                    pass
+                failed(t, f"workday/{t.tenant}: {describe_error(e)}")
         return results
+
+    def _pace(self, host: str) -> None:
+        last = self._last_request.get(host)
+        if last is not None and self.request_delay > 0:
+            gap = self.request_delay - (_clock() - last)
+            if gap > 0:
+                _sleep(gap)
+        self._last_request[host] = _clock()
+
+    def _request(self, session: requests.Session, method: str, url: str,
+                 t: Tenant, **kwargs):
+        """Paced request; on 429 honour Retry-After once, then give up."""
+        host = rate_host(t)
+        for attempt in (1, 2):
+            self._pace(host)
+            resp = getattr(session, method)(url, **kwargs)
+            if resp.status_code != 429:
+                return resp
+            if attempt == 1:
+                wait = _retry_after(resp)
+                print(f"[workday] {t.name} got 429; waiting {wait:.0f}s before one retry")
+                _sleep(wait)
+        raise RateLimited(f"{host} still 429 after Retry-After",
+                          challenge=_is_challenge(resp))
 
     def _fetch_tenant(self, session: requests.Session,
                       t: Tenant) -> tuple[list[Job], bool]:
@@ -250,10 +348,14 @@ class WorkdaySource(Source):
         fails identically on every tick, so letting it block completeness would
         keep the tenant unseeded -- and silently swallowing its alerts -- forever.
 
-        Hitting MAX_PAGES also counts as complete. Postings past the cap were never
-        fetched; if the tenant re-sorts they arrive as 'new' on a seeded board.
-        Those are real, still-open roles and the burst is bounded by the cap --
-        accepted, because otherwise a capped tenant could never seed at all.
+        Hitting OUR page cap is incomplete: the postings past it exist and were
+        never read, so an unseeded tenant must not seed on a partial backlog. A
+        tenant larger than max_pages * PAGE_LIMIT therefore never seeds -- raise
+        WORKDAY_MAX_PAGES rather than relaxing this. A limit Workday itself
+        imposes (a short page before the reported total) ends paging normally
+        and counts as complete.
+
+        RateLimited propagates: a tenant cut off mid-sweep is not ok at all.
         """
         postings, total, capped = self._fetch_listing(session, t)
         self._record(t, raw=len(postings), truncated=capped)
@@ -273,6 +375,8 @@ class WorkdaySource(Source):
             try:
                 payload = self._fetch_detail(session, t, path)
                 job = detail_to_job(t, posting, payload)
+            except RateLimited:
+                raise
             except Exception as e:
                 # a single unreadable posting must not sink its tenant
                 detail_failed += 1
@@ -294,9 +398,9 @@ class WorkdaySource(Source):
         if capped:
             # A truncated fetch that reads like a complete one is the failure
             # mode that already bit the audit once -- say so with the numbers.
-            print(f"[workday] WARNING {t.name} TRUNCATED at the {MAX_PAGES}-page cap: "
+            print(f"[workday] WARNING {t.name} TRUNCATED at the {self.max_pages}-page cap: "
                   f"read {len(postings)} of {total} postings; the rest were not seen.")
-        return jobs, detail_errors == 0
+        return jobs, detail_errors == 0 and not capped
 
     def _fetch_listing(self, session: requests.Session,
                        t: Tenant) -> tuple[list[dict], int | None, bool]:
@@ -305,10 +409,11 @@ class WorkdaySource(Source):
         postings: list[dict] = []
         total: int | None = None
 
-        for page in range(MAX_PAGES):
+        for page in range(self.max_pages):
             body = {"appliedFacets": {}, "limit": PAGE_LIMIT,
                     "offset": page * PAGE_LIMIT, "searchText": ""}
-            resp = session.post(url, json=body, headers=HEADERS, timeout=TIMEOUT)
+            resp = self._request(session, "post", url, t,
+                                 json=body, headers=HEADERS, timeout=TIMEOUT)
             resp.raise_for_status()
             data = resp.json()
             batch = data.get("jobPostings")
@@ -328,6 +433,6 @@ class WorkdaySource(Source):
 
     def _fetch_detail(self, session: requests.Session, t: Tenant, path: str) -> dict:
         url = DETAIL_URL.format(tenant=t.tenant, dc=t.dc, site=t.site, path=path)
-        resp = session.get(url, headers=HEADERS, timeout=TIMEOUT)
+        resp = self._request(session, "get", url, t, headers=HEADERS, timeout=TIMEOUT)
         resp.raise_for_status()
         return resp.json()

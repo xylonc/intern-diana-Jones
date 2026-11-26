@@ -21,7 +21,7 @@ import re
 
 import requests
 
-from bot.sources.base import BoardResult, Job, Source, board_key
+from bot.sources.base import BoardResult, Job, Source, board_key, describe_error
 
 # Careers@Gov's own "Internship" employment-type code. Present on records the
 # platform itself has already classified as internships.
@@ -184,7 +184,7 @@ class CareersGovSource(Source):
             data = resp.json()
         except Exception as e:
             print(f"[careersgov] fetch failed: {type(e).__name__}: {e}")
-            return failed(f"careersgov: {type(e).__name__}")
+            return failed(f"careersgov: {describe_error(e)}")
 
         if not isinstance(data, list):
             print("[careersgov] fetch failed: response body is not a JSON list")
