@@ -8,7 +8,7 @@ import re
 
 import requests
 
-from bot.sources.base import Job, Source
+from bot.sources.base import BoardResult, Job, Source, fetch_slug_boards
 
 API_URL = "https://boards-api.greenhouse.io/v1/boards/{board}/jobs?content=true"
 
@@ -39,18 +39,9 @@ class GreenhouseSource(Source):
     def __init__(self, boards: list[str]):
         self.boards = boards
 
-    def fetch(self) -> list[Job]:
-        """Fetch + normalize jobs across every configured board."""
-        jobs: list[Job] = []
-        self.errors = []
-        for board in self.boards:
-            try:
-                jobs.extend(self._fetch_board(board))
-            except Exception as e:
-                # one dead/invalid board token must not crash the whole run
-                self.errors.append(f"greenhouse/{board}: {type(e).__name__}")
-                print(f"[greenhouse] failed to fetch {board!r}: {type(e).__name__}: {e}")
-        return jobs
+    def fetch_boards(self) -> list[BoardResult]:
+        results, self.errors = fetch_slug_boards("greenhouse", self.boards, self._fetch_board)
+        return results
 
     def _fetch_board(self, board: str) -> list[Job]:
         """Fetch + normalize a board's postings, keeping only intern-looking roles.

@@ -77,6 +77,33 @@ def init_db() -> None:
         )
         """
     )
+    run_cols = [r["name"] for r in conn.execute("PRAGMA table_info(runs)")]
+    if "seeded" not in run_cols:
+        conn.execute("ALTER TABLE runs ADD COLUMN seeded INTEGER NOT NULL DEFAULT 0")
+    # A row here means: this board's full backlog is in `jobs`, so its future
+    # postings are genuinely new. Keys come from sources.base.board_key().
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS seeded_boards (
+            source    TEXT NOT NULL,
+            slug      TEXT NOT NULL,
+            seeded_at TEXT NOT NULL DEFAULT (datetime('now')),
+            PRIMARY KEY (source, slug)
+        )
+        """
+    )
+    # Boards that fetched ok but incomplete and are not yet seeded. Cleared when
+    # the board seeds; the health digest flags rows older than 24h.
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS board_incomplete (
+            source              TEXT NOT NULL,
+            slug                TEXT NOT NULL,
+            first_incomplete_at TEXT NOT NULL DEFAULT (datetime('now')),
+            PRIMARY KEY (source, slug)
+        )
+        """
+    )
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS notifications (

@@ -9,6 +9,7 @@ import sys
 
 from dotenv import load_dotenv
 
+from bot.sources.base import board_key
 
 load_dotenv()
 
@@ -59,7 +60,7 @@ def _merge_boards_file(boards: dict[str, list[str]], path: str) -> None:
                 print(f"[config] {path}:{n}: skipping malformed line {line!r}",
                       file=sys.stderr)
                 continue
-            if slug not in boards[ats]:
+            if board_key(ats, slug) not in {board_key(ats, s) for s in boards[ats]}:
                 boards[ats].append(slug)
 
 

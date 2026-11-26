@@ -5,7 +5,7 @@ Public, no-auth JSON API per board name:
 """
 import requests
 
-from bot.sources.base import Job, Source, is_intern_type
+from bot.sources.base import BoardResult, Job, Source, fetch_slug_boards, is_intern_type
 
 API_URL = "https://api.ashbyhq.com/posting-api/job-board/{name}"
 
@@ -16,17 +16,9 @@ class AshbySource(Source):
     def __init__(self, boards: list[str]):
         self.boards = boards
 
-    def fetch(self) -> list[Job]:
-        jobs: list[Job] = []
-        self.errors = []
-        for board in self.boards:
-            try:
-                jobs.extend(self._fetch_board(board))
-            except Exception as e:
-                # one dead/invalid board name must not crash the whole run
-                self.errors.append(f"ashby/{board}: {type(e).__name__}")
-                print(f"[ashby] failed to fetch {board!r}: {type(e).__name__}: {e}")
-        return jobs
+    def fetch_boards(self) -> list[BoardResult]:
+        results, self.errors = fetch_slug_boards("ashby", self.boards, self._fetch_board)
+        return results
 
     def _fetch_board(self, board: str) -> list[Job]:
         resp = requests.get(API_URL.format(name=board), timeout=10)

@@ -26,7 +26,7 @@ from dataclasses import dataclass
 
 import requests
 
-from bot.sources.base import Job, Source
+from bot.sources.base import BoardResult, Job, Source, board_key
 from bot.sources.careersgov import clean
 
 LIST_URL = "https://{tenant}.{dc}.myworkdayjobs.com/wday/cxs/{tenant}/{site}/jobs"
@@ -216,22 +216,45 @@ class WorkdaySource(Source):
         entry["raw"] += raw
         entry["truncated"] = entry["truncated"] or truncated
 
-    def fetch(self) -> list[Job]:
+    def fetch_boards(self) -> list[BoardResult]:
+        """One BoardResult per tenant triple; the triple is the board key."""
         self.errors = []
         self.breakdown = {}
-        jobs: list[Job] = []
+        results: list[BoardResult] = []
         session = requests.Session()      # keep cookies across pages
         for t in self.tenants:
             try:
-                jobs.extend(self._fetch_tenant(session, t))
+                key = board_key("workday", t)
+                jobs, complete = self._fetch_tenant(session, t)
+                for job in jobs:
+                    job.board = key
+                results.append(BoardResult(key, ok=True, complete=complete, jobs=jobs))
             except Exception as e:
                 # one dead triple must not sink the other tenants
                 self._record(t, raw=0, truncated=False)
-                self.errors.append(f"workday/{t.tenant}: {type(e).__name__}")
+                err = f"workday/{t.tenant}: {type(e).__name__}"
+                self.errors.append(err)
                 print(f"[workday] failed to fetch {t.name!r}: {type(e).__name__}: {e}")
-        return jobs
+                try:
+                    results.append(BoardResult(board_key("workday", t), ok=False, error=err))
+                except ValueError:
+                    pass
+        return results
 
-    def _fetch_tenant(self, session: requests.Session, t: Tenant) -> list[Job]:
+    def _fetch_tenant(self, session: requests.Session,
+                      t: Tenant) -> tuple[list[Job], bool]:
+        """-> (jobs, complete).
+
+        Completeness counts only failures that can heal: an exception on a detail
+        fetch. A posting with no externalPath or an unbuildable detail payload
+        fails identically on every tick, so letting it block completeness would
+        keep the tenant unseeded -- and silently swallowing its alerts -- forever.
+
+        Hitting MAX_PAGES also counts as complete. Postings past the cap were never
+        fetched; if the tenant re-sorts they arrive as 'new' on a seeded board.
+        Those are real, still-open roles and the burst is bounded by the cap --
+        accepted, because otherwise a capped tenant could never seed at all.
+        """
         postings, total, capped = self._fetch_listing(session, t)
         self._record(t, raw=len(postings), truncated=capped)
 
@@ -241,6 +264,7 @@ class WorkdaySource(Source):
 
         jobs: list[Job] = []
         detail_failed = 0
+        detail_errors = 0
         for posting in fresh:
             path = str(posting.get("externalPath") or "")
             if not path:
@@ -252,6 +276,7 @@ class WorkdaySource(Source):
             except Exception as e:
                 # a single unreadable posting must not sink its tenant
                 detail_failed += 1
+                detail_errors += 1
                 print(f"[workday] {t.tenant}: detail failed for {path}: "
                       f"{type(e).__name__}: {e}")
                 continue
@@ -271,7 +296,7 @@ class WorkdaySource(Source):
             # mode that already bit the audit once -- say so with the numbers.
             print(f"[workday] WARNING {t.name} TRUNCATED at the {MAX_PAGES}-page cap: "
                   f"read {len(postings)} of {total} postings; the rest were not seen.")
-        return jobs
+        return jobs, detail_errors == 0
 
     def _fetch_listing(self, session: requests.Session,
                        t: Tenant) -> tuple[list[dict], int | None, bool]:

@@ -21,7 +21,7 @@ import re
 
 import requests
 
-from bot.sources.base import Job, Source
+from bot.sources.base import BoardResult, Job, Source, board_key
 
 # Careers@Gov's own "Internship" employment-type code. Present on records the
 # platform itself has already classified as internships.
@@ -163,27 +163,32 @@ class CareersGovSource(Source):
     def __init__(self, data_url: str):
         self.data_url = data_url
 
-    def fetch(self) -> list[Job]:
-        """Download the snapshot and return valid internship Jobs.
+    def fetch_boards(self) -> list[BoardResult]:
+        """Download the snapshot; the whole feed is ONE board, "feed".
 
         Any top-level failure (network, HTTP status, bad JSON, non-list body) is
-        logged with a token-free message and returns [] so Greenhouse, Lever and
-        Ashby still complete. Individual malformed records are skipped, not fatal.
+        logged with a token-free message and yields ok=False so Greenhouse, Lever
+        and Ashby still complete. A malformed record fails the same way on every
+        fetch, so skipping it does not make the feed incomplete.
         """
         self.errors = []
+        key = board_key("careersgov", self.data_url)
+
+        def failed(err: str) -> list[BoardResult]:
+            self.errors.append(err)
+            return [BoardResult(key, ok=False, error=err)]
+
         try:
             resp = requests.get(self.data_url, timeout=30)
             resp.raise_for_status()
             data = resp.json()
         except Exception as e:
-            self.errors.append(f"careersgov: {type(e).__name__}")
             print(f"[careersgov] fetch failed: {type(e).__name__}: {e}")
-            return []
+            return failed(f"careersgov: {type(e).__name__}")
 
         if not isinstance(data, list):
-            self.errors.append("careersgov: body is not a JSON list")
             print("[careersgov] fetch failed: response body is not a JSON list")
-            return []
+            return failed("careersgov: body is not a JSON list")
 
         total = len(data)
         candidates = 0
@@ -203,6 +208,7 @@ class CareersGovSource(Source):
             if job is None:
                 skipped_invalid += 1
                 continue
+            job.board = key
             jobs.append(job)
             retained += 1
 
@@ -210,4 +216,4 @@ class CareersGovSource(Source):
             f"[careersgov] fetched={total} internship_candidates={candidates} "
             f"retained={retained} skipped_invalid={skipped_invalid}"
         )
-        return jobs
+        return [BoardResult(key, ok=True, complete=True, jobs=jobs)]
