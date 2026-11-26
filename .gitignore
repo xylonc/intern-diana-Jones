@@ -6,6 +6,10 @@ jobs.db*
 *-backup*
 *.log
 __pycache__/
+# harvest_boards.py intermediates (boards.txt itself is fine to commit)
+harvest_results.csv
+harvest_report.csv
+lastround_ats_directory.csv
 .venv/
 
 # Local AI-assistant config / project instructions (not for the public repo)

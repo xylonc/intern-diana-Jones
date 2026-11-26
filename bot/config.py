@@ -5,8 +5,10 @@ directly. load_dotenv() reads a local .env file (gitignored) into the
 process environment, keeping secrets out of the repo.
 """
 import os
+import sys
 
 from dotenv import load_dotenv
+
 
 load_dotenv()
 
@@ -43,11 +45,54 @@ def _bool(name: str, default: bool = False) -> bool:
     return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _merge_boards_file(boards: dict[str, list[str]], path: str) -> None:
+    """Append `ats:slug` lines from `path` onto the env-var lists, in place,
+    skipping duplicates. Malformed lines are reported, never fatal."""
+    with open(path, encoding="utf-8") as fh:
+        for n, line in enumerate(fh, 1):
+            line = line.split("#", 1)[0].strip()
+            if not line:
+                continue
+            ats, sep, slug = line.partition(":")
+            ats, slug = ats.strip().lower(), slug.strip()
+            if not sep or not slug or ats not in boards:
+                print(f"[config] {path}:{n}: skipping malformed line {line!r}",
+                      file=sys.stderr)
+                continue
+            if slug not in boards[ats]:
+                boards[ats].append(slug)
+
+
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 GREENHOUSE_BOARDS = _list("GREENHOUSE_BOARDS")
 LEVER_COMPANIES = _list("LEVER_COMPANIES")
 ASHBY_BOARDS = _list("ASHBY_BOARDS")
+
+# Optional shared board pool produced by harvest_boards.py, merged with the env
+# vars above. Unset -> behaviour is exactly the env-only lists.
+BOARDS_FILE = os.getenv("BOARDS_FILE", "").strip()
+if BOARDS_FILE:
+    _boards = {"greenhouse": GREENHOUSE_BOARDS, "lever": LEVER_COMPANIES,
+               "ashby": ASHBY_BOARDS}
+    if os.path.exists(BOARDS_FILE):
+        _merge_boards_file(_boards, BOARDS_FILE)
+    else:
+        # Set-but-missing must be loud: silently falling back to the env lists
+        # would look exactly like a quiet market.
+        print(f"[config] BOARDS_FILE={BOARDS_FILE!r} not found -- using env vars only",
+              file=sys.stderr)
+    # Same slug on two ATSs is usually one company -> every SG role alerted twice,
+    # because `source` is part of the jobs dedup key.
+    _seen: dict[str, str] = {}
+    for _ats, _slugs in _boards.items():
+        for _slug in _slugs:
+            if _slug.lower() in _seen:
+                print(f"[config] warning: {_slug!r} is on both {_seen[_slug.lower()]} "
+                      f"and {_ats} -- likely double alerts", file=sys.stderr)
+            _seen[_slug.lower()] = _ats
+    print("[config] boards: " + ", ".join(f"{a}={len(s)}" for a, s in _boards.items()),
+          file=sys.stderr)
 KEYWORDS = [k.lower() for k in _list("KEYWORDS")]
 DB_PATH = os.getenv("DB_PATH", "jobs.db")
 

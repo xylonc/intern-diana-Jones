@@ -96,6 +96,83 @@ location filter will surface a SG role automatically the moment one is posted.
 After adding boards, **re-run `python main.py seed`** before the next pipeline
 pass, or the new boards' existing backlog will be alerted to every subscriber.
 
+### Harvesting boards at scale (`boards.txt`)
+
+Hand-picking caps the pool at whatever one person thought of. `harvest_boards.py`
+instead surveys every board in the public
+[LastRound AI ATS Company Directory](https://datahub.io/lastroundai-hiring-data/lastroundai-hiring-data)
+(~9.9k Greenhouse / Lever / Ashby slugs, CC BY 4.0) and keeps the ones with **any**
+Singapore role, intern or not. A company hiring in SG now is likely to post SG
+interns later, and the board pool is shared while keywords stay per-user.
+
+It is read-only. It never touches `jobs.db`, `.env` or crontab, and it calls the raw
+public endpoints rather than the Source classes, because those drop non-intern
+roles.
+
+```bash
+python harvest_boards.py --limit 50      # smoke test
+python harvest_boards.py                 # full run, ~10 min at 8 workers
+python harvest_boards.py --retry-errors  # re-check rows that timed out / 5xx'd
+```
+
+- **Resumable.** Each finished board is appended to `harvest_results.csv`; an
+  interrupted run picks up where it stopped.
+- **`boards.txt`**: one `ats:slug` per line, only boards with ≥1 SG role, with an
+  attribution header.
+- **`harvest_report.csv`**: every board with `total_jobs`, `sg_jobs`,
+  `sg_intern_jobs` and its error, for manual review.
+- **Multi-ATS dedupe.** If one company resolves on two ATSs, only the board with
+  more SG roles is kept, because `source` is part of the jobs dedup key and both
+  boards would alert the same role. Matching is by normalised company name within
+  the directory only. Slugs already in your env vars are checked at load time
+  instead (see the `[config] warning` below).
+
+SG match is `\b(singapore|sg)\b` over every listed location (Lever `allLocations`,
+Ashby `secondaryLocations`). The pipeline's own gate is stricter: it checks only
+the primary location for the substring `singapore`. So a board kept only because
+of a secondary location or an "SG" abbreviation is polled but may never alert.
+That costs an extra request, not a missed role.
+
+**Loading it.** Set `BOARDS_FILE=boards.txt` in `.env`. Entries are merged with
+`GREENHOUSE_BOARDS` / `LEVER_COMPANIES` / `ASHBY_BOARDS` and de-duplicated. When
+`BOARDS_FILE` is set, every process logs `[config] boards: greenhouse=N, lever=N,
+ashby=N` to stderr, so an empty or missing file is visible in the logs rather
+than looking like a quiet market. A missing file and malformed lines are reported
+too. When unset, behaviour is exactly the env-only lists. (`.env.example` is
+documentation only; only `.env` is read.)
+
+#### Rollout order (do not skip; this is the flood-prevention step)
+
+The new boards' entire current backlog is unseen. If a pipeline tick runs between
+"BOARDS_FILE set" and "seed finished", every subscriber gets flooded. A seed over
+hundreds of boards takes minutes, so it can easily straddle a `*/15` tick.
+
+1. **Add the cron lock first** (recommended; not applied automatically). This
+   makes overlapping pipeline runs skip instead of stacking, which a much larger
+   board pool makes likely:
+   ```cron
+   */15 * * * * flock -n /tmp/intern-pipeline.lock <existing pipeline command>
+   ```
+2. Copy `boards.txt` to the VM and add `BOARDS_FILE=boards.txt` to `.env`.
+3. **Immediately** seed, holding the same lock so no tick can start mid-seed.
+   Without `-n`, flock waits for any in-flight tick to finish first:
+   ```bash
+   flock /tmp/intern-pipeline.lock .venv/bin/python main.py seed
+   ```
+4. Check the `[config] boards:` line in the seed output and the next
+   `pipeline.log`.
+
+> ⚠️ Without step 1, the lock in step 3 protects nothing: an unlocked cron entry
+> never looks at it. In that case comment out the pipeline cron line during the
+> seed instead.
+
+**Watch the pass duration afterwards.** Sources fetch boards sequentially, and
+Greenhouse fetches use `?content=true` (full descriptions). Going from ~40 to
+several hundred boards can push one pass towards the 15-minute interval. The
+`seed` run is a good benchmark, since it fetches exactly what a pass fetches. If
+it's close to 15 minutes, the lock keeps runs from overlapping, but the effective
+cadence drops.
+
 
 ## Careers@Gov (Singapore public-service)
 
@@ -489,6 +566,7 @@ bot/
     careersgov.py      # Careers@Gov snapshot (optional; SG public-service interns)
 main.py                # entry points: run pipeline / register / seed
 verify_boards.py       # audit candidate Greenhouse/Lever/Ashby slugs (read-only)
+harvest_boards.py      # build boards.txt from a public ATS directory (read-only)
 verify_careersgov.py   # audit the Careers@Gov dataset (read-only)
 requirements.txt
 .env.example
