@@ -537,8 +537,18 @@ Any of these problems is listed at the top of the report, above the numbers:
 - runs started but never finished
 - a source reported a fetch error
 - a source fetched 0 after producing results earlier in the day
+- an enabled source has no completed pass within its threshold
+  (`HEALTH_SOURCE_STALE_HOURS`, default 1h; Workday `HEALTH_WORKDAY_STALE_HOURS`,
+  default 3h). This catches a cron line that stopped firing, or `flock -n`
+  skipping every tick, neither of which writes a `runs` row.
+
+Source errors, empty sweeps and truncation are judged on **each source's latest
+pass**, not only the last run. Workday runs on its own hourly cron, so the last
+run before the digest is almost never a Workday run. Per-source lines taken from
+an earlier run show their age, e.g. `workday:ocbc 1242→0→0 (40 min ago)`.
 
 Tunables (all optional, with defaults): `HEALTH_STALE_HOURS`,
+`HEALTH_SOURCE_STALE_HOURS`, `HEALTH_WORKDAY_STALE_HOURS`,
 `HEALTH_RETENTION_DAYS`, `HEALTH_TZ_OFFSET_HOURS` (default 8 — timestamps are
 stored UTC and shifted for display). If `TELEGRAM_CHAT_ID` is unset the report
 prints to stdout instead of sending, which is what the cron log captures.

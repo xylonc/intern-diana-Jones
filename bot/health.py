@@ -8,11 +8,14 @@ Never calls get_updates(): the README's single-owner contract on `tg_offset`
 means only `main.py register` may poll Telegram.
 """
 import json
+import re
 
 from bot.config import (
     HEALTH_RETENTION_DAYS,
+    HEALTH_SOURCE_STALE_HOURS,
     HEALTH_STALE_HOURS,
     HEALTH_TZ_OFFSET_HOURS,
+    HEALTH_WORKDAY_STALE_HOURS,
     TELEGRAM_CHAT_ID,
 )
 from bot.db import get_connection, init_db
@@ -41,8 +44,71 @@ def _age(hours: float) -> str:
     return f"{minutes // (60 * 24)} days"
 
 
+def _source_of(name: str) -> str:
+    """"workday:ocbc" / "workday/dbs: HTTPError 429" / "careersgov: ..." -> source."""
+    m = re.match(r"[a-z]+", name)
+    return m.group(0) if m else name
+
+
+def _errors(blob) -> list[str]:
+    try:
+        parsed = json.loads(blob) if blob else []
+    except ValueError:
+        return []
+    return [str(e) for e in parsed] if isinstance(parsed, list) else []
+
+
+def _latest_by_source(connection) -> dict[str, dict]:
+    """Each source's view from the latest completed run that COVERED it.
+
+    The overall last run is no longer a picture of every source: Workday is
+    polled only by its own hourly cron, so the run before the daily digest is
+    almost never a Workday run. Reading just that run hid Workday's errors,
+    empty sweeps and truncation entirely.
+    """
+    latest: dict[str, dict] = {}
+    rows = connection.execute(
+        """
+        SELECT id, per_source, error_detail,
+               (julianday('now') - julianday(finished_at)) * 24.0 AS hours_ago
+        FROM runs WHERE finished_at IS NOT NULL ORDER BY id DESC
+        """
+    )
+    for row in rows:
+        per_source = _per_source(row["per_source"])
+        errors = _errors(row["error_detail"])
+        for source in {_source_of(k) for k in per_source} - set(latest):
+            latest[source] = {
+                "run_id": row["id"],
+                "hours_ago": row["hours_ago"],
+                "per_source": {k: v for k, v in per_source.items()
+                               if _source_of(k) == source},
+                "errors": [e for e in errors if _source_of(e) == source],
+            }
+    return latest
+
+
+def _stale_sources(latest: dict[str, dict]) -> list[tuple[str, float | None, float]]:
+    """Enabled sources whose latest completed pass is older than their threshold.
+
+    "Completed pass" means the source was covered by a finished run, whatever its
+    boards returned: staleness answers "is its cron alive?", source_errors
+    answers "is it working?". Merging them would report one cause twice.
+    """
+    from bot.pipeline import OWN_CADENCE, _source_factories   # avoid import cycle
+
+    stale = []
+    for source in sorted(_source_factories()):
+        threshold = (HEALTH_WORKDAY_STALE_HOURS if source in OWN_CADENCE
+                     else HEALTH_SOURCE_STALE_HOURS)
+        hours = latest.get(source, {}).get("hours_ago")
+        if hours is None or hours >= threshold:
+            stale.append((source, hours, threshold))
+    return stale
+
+
 def collect(connection) -> dict:
-    """Snapshot the last completed run plus 24h aggregates."""
+    """Snapshot the last completed run, each source's latest view, and 24h aggregates."""
     last = connection.execute(
         f"""
         SELECT *,
@@ -90,10 +156,28 @@ def collect(connection) -> dict:
 
     subscribers = connection.execute("SELECT COUNT(*) AS n FROM users").fetchone()["n"]
 
+    latest = _latest_by_source(connection)
+    per_source: dict[str, dict] = {}
+    older: dict[str, float] = {}         # key -> hours ago, for keys not from `last`
+    errors: list[str] = []
+    for source in sorted(latest):
+        view = latest[source]
+        per_source.update(view["per_source"])
+        errors += view["errors"]
+        if last is not None and view["run_id"] != last["id"]:
+            older.update({k: view["hours_ago"] for k in view["per_source"]})
+    if last is not None:
+        # Errors no covered source claims would otherwise vanish; keep them.
+        errors += [e for e in _errors(last["error_detail"])
+                   if _source_of(e) not in latest]
+
     return {
         "last": last,
-        "per_source": _per_source(last["per_source"]) if last else {},
-        "errors": json.loads(last["error_detail"]) if last and last["error_detail"] else [],
+        "last_per_source": _per_source(last["per_source"]) if last else {},
+        "per_source": per_source,
+        "per_source_older": older,
+        "stale_sources": _stale_sources(latest),
+        "errors": errors,
         "started_24h": started_24h,
         "unfinished": unfinished,
         "totals": totals,
@@ -133,6 +217,20 @@ def anomalies(snap: dict) -> list[tuple[str, str]]:
             f"🔴 No completed run for {_age(last['hours_ago'])} "
             f"(threshold {HEALTH_STALE_HOURS}h) — is the pipeline cron alive?",
         ))
+
+    # Only when the whole pipeline isn't already flagged stale: one dead box
+    # should read as one problem, not one line per source.
+    if last is not None and last["hours_ago"] < HEALTH_STALE_HOURS:
+        stale = snap.get("stale_sources", [])
+        if stale:
+            found.append((
+                "source_stale",
+                "⚠️ Not polled recently: " + ", ".join(
+                    f"{name} never" if hours is None
+                    else f"{name} {_age(hours)} ago (threshold {threshold:g}h)"
+                    for name, hours, threshold in stale
+                ) + " — cron line or lock skipping it?",
+            ))
 
     if snap["unfinished"]:
         found.append((
@@ -199,7 +297,8 @@ def _scope(snap: dict) -> str:
     keys -- the same coverage record source_dark uses. Sub-keys collapse to their
     source, so four Workday tenants read as "workday", not four names.
     """
-    covered = {name.split(":", 1)[0] for name in snap["per_source"]}
+    covered = {name.split(":", 1)[0]
+               for name in snap.get("last_per_source", snap["per_source"])}
     known = {name.split(":", 1)[0] for name in snap["best_24h"]}
     if covered and known and covered < known:
         return f" ({', '.join(sorted(covered))} only)"
@@ -228,11 +327,15 @@ def format_report(snap: dict, found: list[tuple[str, str]]) -> str:
         if snap["per_source"]:
             # One line per key: Workday reports per tenant, so this list grows
             # with the tenant count and no longer fits a single readable line.
+            # Each source's latest pass, not only the last run's: keys from an
+            # earlier run say how old they are.
             lines.append("Per source (saw→fetched→kept):")
+            older = snap.get("per_source_older", {})
             for name, counts in sorted(snap["per_source"].items()):
                 mark = " ⚠️ truncated" if counts.get("truncated") else ""
+                age = f" ({_age(older[name])} ago)" if name in older else ""
                 lines.append(
-                    f"  {name} {counts['raw']}→{counts['fetched']}→{counts['kept']}{mark}"
+                    f"  {name} {counts['raw']}→{counts['fetched']}→{counts['kept']}{mark}{age}"
                 )
         totals = snap["totals"]
         lines.append("")

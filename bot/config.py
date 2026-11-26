@@ -108,6 +108,11 @@ DB_PATH = os.getenv("DB_PATH", "jobs.db")
 # report flags it (should comfortably exceed the pipeline's cron interval).
 HEALTH_STALE_HOURS = _int("HEALTH_STALE_HOURS", 3)
 HEALTH_RETENTION_DAYS = _int("HEALTH_RETENTION_DAYS", 30)
+# Per-source: flag an enabled source whose latest completed pass is older than
+# this. Catches a cron line that stopped firing, or flock -n skipping every
+# tick -- neither writes a runs row, so nothing else would notice.
+HEALTH_SOURCE_STALE_HOURS = _float("HEALTH_SOURCE_STALE_HOURS", 1.0)
+HEALTH_WORKDAY_STALE_HOURS = _float("HEALTH_WORKDAY_STALE_HOURS", 3.0)
 # Timestamps are stored UTC; shift them for display so the report reads in local time.
 HEALTH_TZ_OFFSET_HOURS = _int("HEALTH_TZ_OFFSET_HOURS", 8)
 
