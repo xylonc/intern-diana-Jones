@@ -297,6 +297,13 @@ class FetchTest(unittest.TestCase):
 
 
 class ParseTenantsTest(unittest.TestCase):
+    def test_shipped_file_has_wd3_commented_out(self):
+        import os
+        path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                            "workday.txt")
+        names = [t.name for t in parse_tenants(path)]
+        self.assertEqual(names, ["mastercard/wd1/Campus", "ocbc/wd102/External"])
+
     def _write(self, text: str) -> str:
         import tempfile
         fh = tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8")
